@@ -163,25 +163,27 @@ try {
     if (!element) throw Error('Missing control: ' + text);
     element.click();
   }, text);
-  const openSettings = async () => {
+  const openSettings = async (directoryName) => {
     await page.goto('http://127.0.0.1:' + server.address().port + '/options.html');
     await page.waitForSelector('aside nav a');
     await clickText('设置');
     await page.waitForFunction(() => document.querySelectorAll('.cloud-history-item').length === 5);
+    if (directoryName) await page.waitForFunction(name =>
+      document.querySelector('.directory-info')?.textContent.includes(name), {}, directoryName);
   };
-  await openSettings();
+  await openSettings('fixture-backups');
   assert.equal(await page.evaluate(() => window.openpassFixture.values.enableDirectoryBackup), true);
-  assert.match(await page.$eval('.directory-section', el => el.textContent), /fixture-backups/);
+  assert.match(await page.$eval('.directory-section', el => el.textContent), /目录已保存，需重新确认写入权限/);
   await clickText('重新授权');
   await page.waitForFunction(() => document.querySelector('.directory-section').textContent.includes('已获得目录写入权限'));
   assert.equal(await page.evaluate(() => window.openpassFixture.permissionRequests), 1);
   assert.equal(await page.evaluate(() => window.openpassFixture.pickerCalls), 0);
-  await openSettings();
+  await openSettings('fixture-backups');
   await page.evaluate(() => { window.openpassFixture.denyDirectoryPermission = true; });
   await clickText('重新授权');
   await page.waitForFunction(() => document.querySelector('.directory-section').textContent.includes('权限被拒绝'));
   assert.equal(await page.evaluate(() => window.openpassFixture.values.enableDirectoryBackup), true);
-  await openSettings();
+  await openSettings('fixture-backups');
   // Disabling directory backup must leave its saved directory and recovery button visible.
   await page.evaluate(() => {
     [...document.querySelectorAll('.settings-item')].find(el => el.textContent.includes('自动保存到本地目录')).querySelector('input').click();

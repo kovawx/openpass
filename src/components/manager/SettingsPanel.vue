@@ -172,7 +172,10 @@ async function loadAllSettings() {
   cloudConfigExpanded.value = !hasStoredCloudCredentials.value;
   isInitialized.value = true;
 
-  void autoBackup.getDirectoryInfo().then(info => { directoryInfo.value ??= info; })
+  const directoryBeforeRead = directoryInfo.value;
+  void autoBackup.getDirectoryInfo().then(info => {
+    if (directoryInfo.value === directoryBeforeRead) directoryInfo.value = info;
+  })
     .catch(error => showToast(getErrorMessage(error, '读取备份目录失败'), 'error'));
   if (hasStoredCloudCredentials.value) void loadCloudVersions();
   await refreshCloudPasswordChoice();
