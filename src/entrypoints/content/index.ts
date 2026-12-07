@@ -1,6 +1,5 @@
 import { installGlobalRuntimeErrorListeners } from '@/utils/runtimeErrors';
-import { matchSecrets } from '@/utils/domainMatch';
-import { detectOtpInputGroups } from '@/utils/otpInputDom';
+import { detectOtpInputGroups, MFA_METHOD_SELECTOR } from '@/utils/otpInputDom';
 import { readQrElementSource, readQrImageSource, readPageQrSources } from '@/utils/qrImage';
 import { withQrTimeout, type NormalizedPoint } from '@/utils/qrScan';
 
@@ -39,8 +38,6 @@ interface QrScanCandidate {
   rect: { x: number; y: number; width: number; height: number };
 }
 
-const CONFIG = { checkInterval: 1000 } as const;
-
 installGlobalRuntimeErrorListeners('content', window, {
   ignoreExternalScriptErrors: true
 });
@@ -49,17 +46,21 @@ export default defineContentScript({
   matches: ['<all_urls>'],
   allFrames: true,
   matchAboutBlank: true,
-  runAt: 'document_idle',
-  main() {
+  runAt: 'document_start',
+  main(ctx) {
     const groupButtons = new Map<HTMLInputElement, GroupButtonEntry>();
     let currentSecrets: ContentSecret[] = [];
     let currentUrl = window.location.href;
-    let detectionIntervalId: number | null = null;
     let domObserver: MutationObserver | null = null;
+    let layoutObserver: MutationObserver | null = null;
+    let detectedGroups: OtpGroup[] = [];
+    let detectionEvents: AbortController | undefined;
+    let detectionFrame: number | undefined;
+    let rescanInputs = false;
+    let fetchRevision = 0;
+    let needsRefresh = true;
     let qrOverlay: HTMLDivElement | null = null;
     let qrOverlayCleanup: (() => void) | null = null;
-
-    injectStyles();
 
     function injectStyles() {
       if (document.getElementById('openpass-content-styles')) {
@@ -88,16 +89,20 @@ export default defineContentScript({
       });
     }
 
-    function getMatchingSecrets(): ContentSecret[] {
-      return matchSecrets(currentUrl, currentSecrets);
-    }
-
     async function fetchSecrets() {
+      needsRefresh = true;
+      if (document.hidden) return;
+      const revision = ++fetchRevision;
       try {
         const result = await chrome.runtime.sendMessage({ action: 'getSecrets' });
+        if (revision !== fetchRevision) return;
+        needsRefresh = false;
         currentSecrets = Array.isArray(result?.secrets) ? result.secrets : [];
-        if (!currentSecrets.length) { closeSelector(); removeAllButtons(); }
-        updateAllButtons();
+        if (currentSecrets.length && !document.hidden) startDetection();
+        else {
+          stopDetection();
+          removeAllButtons();
+        }
       } catch (error) {
         if ((error as Error).message?.includes('Extension context invalidated')) {
           console.warn('OpenPass: 扩展上下文已失效，请刷新页面');
@@ -108,51 +113,93 @@ export default defineContentScript({
       }
     }
 
-    function observeUrlChange() {
-      const originalPushState = history.pushState;
-      history.pushState = function (...args: Parameters<History['pushState']>) {
-        originalPushState.apply(this, args);
-        onUrlChange();
-      };
-
-      const originalReplaceState = history.replaceState;
-      history.replaceState = function (...args: Parameters<History['replaceState']>) {
-        originalReplaceState.apply(this, args);
-        onUrlChange();
-      };
-
-      window.addEventListener('popstate', onUrlChange);
-    }
-
     function onUrlChange() {
       if (currentUrl === window.location.href) {
         return;
       }
 
       currentUrl = window.location.href;
+      fetchRevision++;
+      currentSecrets = [];
+      stopDetection();
       removeAllButtons();
-      void fetchSecrets().then(detectInputs).catch(console.error);
+      void fetchSecrets().catch(console.error);
+    }
+
+    function scheduleDetection(scanInputs = true) {
+      if (document.hidden || !currentSecrets.length) return;
+      rescanInputs ||= scanInputs;
+      if (detectionFrame !== undefined) return;
+      detectionFrame = requestAnimationFrame(() => {
+        detectionFrame = undefined;
+        const scan = rescanInputs;
+        rescanInputs = false;
+        if (window.location.href !== currentUrl) onUrlChange();
+        else {
+          if (scan) discoverInputGroups();
+          updateGroupButtons();
+        }
+      });
+    }
+
+    function hasInput(node: Node) {
+      return node instanceof Element && (node.matches('input') || !!node.querySelector('input'));
     }
 
     function startDetection() {
-      detectInputs();
+      scheduleDetection();
+      if (domObserver) return;
+      domObserver = new MutationObserver(mutations => {
+        if (rescanInputs) return;
+        const inputsChanged = mutations.some(mutation => mutation.type === 'attributes'
+          ? hasInput(mutation.target)
+          : Array.from(mutation.addedNodes).some(hasInput) || Array.from(mutation.removedNodes).some(hasInput));
+        if (inputsChanged) scheduleDetection();
+        else if (groupButtons.size) scheduleDetection(false);
+      });
+      // At document_start the parser may not have created the form or even <html> yet.
+      domObserver.observe(document, {
+        childList: true, subtree: true, attributes: true,
+        attributeFilter: ['type', 'autocomplete', 'name', 'id', 'maxlength', 'inputmode', 'pattern',
+          'placeholder', 'aria-label', 'aria-labelledby', 'aria-describedby', 'disabled', 'readonly']
+      });
+      detectionEvents = new AbortController();
+      const signal = detectionEvents.signal;
+      document.addEventListener('change', ({ target }) => {
+        if (target instanceof HTMLSelectElement && target.matches(MFA_METHOD_SELECTOR)) scheduleDetection();
+      }, { signal, capture: true });
+      window.addEventListener('resize', () => scheduleDetection(false), { signal, passive: true });
+      window.addEventListener('scroll', () => {
+        if (groupButtons.size) scheduleDetection(false);
+      }, { capture: true, passive: true, signal });
+    }
 
-      if (detectionIntervalId === null) {
-        detectionIntervalId = window.setInterval(detectInputs, CONFIG.checkInterval);
+    function stopDetection() {
+      domObserver?.disconnect();
+      domObserver = null;
+      layoutObserver?.disconnect();
+      layoutObserver = null;
+      detectedGroups = [];
+      detectionEvents?.abort();
+      detectionEvents = undefined;
+      if (detectionFrame !== undefined) {
+        cancelAnimationFrame(detectionFrame);
+        detectionFrame = undefined;
       }
+      rescanInputs = false;
+    }
 
-      if (!domObserver && document.body) {
-        domObserver = new MutationObserver((mutations) => {
-          const shouldCheck = mutations.some((mutation) => mutation.addedNodes.length > 0);
-          if (shouldCheck) {
-            detectInputs();
-          }
-        });
-
-        domObserver.observe(document.body, {
-          childList: true,
-          subtree: true
-        });
+    function handleVisibilityChange() {
+      if (document.hidden) {
+        if (needsRefresh) fetchRevision++;
+        stopDetection();
+        closeSelector();
+      } else if (currentUrl !== window.location.href) {
+        onUrlChange();
+      } else if (needsRefresh) {
+        void fetchSecrets().catch(console.error);
+      } else if (currentSecrets.length) {
+        startDetection();
       }
     }
 
@@ -164,6 +211,7 @@ export default defineContentScript({
     }
 
     function createQrOverlay(message: string) {
+      injectStyles();
       closeQrOverlay();
       const overlay = document.createElement('div');
       overlay.className = 'openpass-qr-overlay';
@@ -290,24 +338,32 @@ export default defineContentScript({
       overlay.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); });
     }
 
-    function positionGroupButton(group: OtpGroup, button: HTMLDivElement) {
-      const rect = group.anchor.getBoundingClientRect();
-      button.style.top = `${rect.top + rect.height / 2}px`;
-      button.style.left = group.isMulti
+    function positionGroupButton(group: OtpGroup, button: HTMLDivElement, rect: DOMRect) {
+      const top = `${rect.top + rect.height / 2}px`;
+      const left = group.isMulti
         ? `${Math.max(4, rect.left - 32)}px`
         : `${Math.max(4, rect.right - 30)}px`;
+      if (button.style.top !== top) button.style.top = top;
+      if (button.style.left !== left) button.style.left = left;
     }
 
-    function createGroupButton(group: OtpGroup) {
+    function describeGroup(group: OtpGroup) {
+      const count = currentSecrets.length;
+      return group.isMulti
+        ? `OpenPass - 点击填充验证码 (${count} 个密钥，${group.inputs.length} 位)`
+        : `OpenPass - 点击填充验证码 (${count} 个密钥)`;
+    }
+
+    function createGroupButton(group: OtpGroup, rect: DOMRect) {
       if (groupButtons.has(group.anchor)) {
         return;
       }
 
-      const matches = getMatchingSecrets();
-      if (matches.length === 0) {
+      if (currentSecrets.length === 0) {
         return;
       }
 
+      injectStyles();
       const button = document.createElement('div');
       button.className = `openpass-float-btn openpass-has-secret${
         group.isMulti ? ' openpass-group' : ''
@@ -318,44 +374,71 @@ export default defineContentScript({
           <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
         </svg>
       `;
-      button.title = group.isMulti
-        ? `OpenPass - 点击填充验证码 (${matches.length} 个密钥，${group.inputs.length} 位)`
-        : `OpenPass - 点击填充验证码 (${matches.length} 个密钥)`;
+      button.title = describeGroup(group);
       button.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
-        void fillCode(group.inputs, button);
+        const [liveGroup] = detectOtpInputGroups(group.inputs.filter(isVisibleInput));
+        if (liveGroup?.anchor === group.anchor) void fillCode(liveGroup.inputs, button);
+        else scheduleDetection();
       });
 
       document.body.appendChild(button);
-      positionGroupButton(group, button);
+      positionGroupButton(group, button, rect);
       groupButtons.set(group.anchor, { group, button });
     }
 
-    function detectInputs() {
-      const allInputs = Array.from(document.querySelectorAll<HTMLInputElement>('input'));
-      const candidates = allInputs.filter(
-        (input) =>
-          input.type !== 'hidden' &&
-          input.offsetParent !== null &&
-          !input.disabled &&
-          !input.readOnly
-      );
+    function isEditableInput(input: HTMLInputElement) {
+      return input.type !== 'hidden' && !input.matches(':disabled') && !input.readOnly;
+    }
 
-      const groups = detectOtpInputGroups(candidates);
+    function isVisibleInput(input: HTMLInputElement) {
+      return input.isConnected && isEditableInput(input) && input.offsetParent !== null;
+    }
+
+    function discoverInputGroups() {
+      detectedGroups = detectOtpInputGroups(
+        Array.from(document.querySelectorAll<HTMLInputElement>('input')).filter(isEditableInput)
+      );
+      layoutObserver?.disconnect();
+      if (!detectedGroups.length) return;
+
+      // Styles and visibility only affect known code fields and their ancestors.
+      layoutObserver ??= new MutationObserver(() => scheduleDetection(false));
+      const ancestors = new Set<Element>();
+      for (const group of detectedGroups) {
+        for (const input of group.inputs) {
+          for (let element: Element | null = input; element && !ancestors.has(element); element = element.parentElement) {
+            ancestors.add(element);
+          }
+        }
+      }
+      for (const element of ancestors) {
+        layoutObserver.observe(element, { attributes: true, attributeFilter: ['hidden', 'open', 'class', 'style'] });
+      }
+    }
+
+    function updateGroupButtons() {
+      if (!document.body) return;
+      // Read geometry before inserting or moving any button.
+      const visibleGroups = detectedGroups.filter(group => group.inputs.every(isVisibleInput))
+        .map(group => ({ group, rect: group.anchor.getBoundingClientRect() }));
       const liveAnchors = new Set<HTMLInputElement>();
 
-      for (const group of groups) {
+      for (const { group, rect } of visibleGroups) {
         liveAnchors.add(group.anchor);
         const existing = groupButtons.get(group.anchor);
-        if (existing) {
+        if (existing?.button.isConnected) {
           // DOM 可能增删了分位输入框，同步最新列表
           existing.group.inputs = group.inputs;
           existing.group.isMulti = group.isMulti;
-          positionGroupButton(existing.group, existing.button);
+          const title = describeGroup(group);
+          if (existing.button.title !== title) existing.button.title = title;
+          positionGroupButton(existing.group, existing.button, rect);
           continue;
         }
-        createGroupButton(group);
+        if (existing) removeGroupButton(group.anchor);
+        createGroupButton(group, rect);
       }
 
       cleanupStaleGroups(liveAnchors);
@@ -427,11 +510,21 @@ export default defineContentScript({
       delete selector.dataset.intervalId;
     }
 
+    async function previewCodes(matches: ContentSecret[]) {
+      const result = await chrome.runtime.sendMessage({
+        action: 'previewPageCodes',
+        ids: matches.flatMap(entry => entry.id ? [entry.id] : [])
+      }).catch(() => undefined);
+      const codes: { id: string; code: string; expiresAt: number | null }[] = result?.codes ?? [];
+      const now = Date.now();
+      return new Map(codes.map(({ id, code, expiresAt }) => [id, {
+        code, remainingSeconds: expiresAt === null ? 0 : Math.max(0, Math.ceil((expiresAt - now) / 1000))
+      }]));
+    }
+
     function startCountdown(selector: HTMLDivElement, matches: ContentSecret[]) {
       const countdownElements = selector.querySelectorAll<HTMLElement>('.openpass-countdown');
-      if (countdownElements.length === 0) {
-        return;
-      }
+      if (!selector.isConnected || document.hidden || !matches.some(match => match.type !== 'hotp')) return;
 
       const intervalId = window.setInterval(async () => {
         if (!document.body.contains(selector)) {
@@ -439,14 +532,14 @@ export default defineContentScript({
           return;
         }
 
-        let needRefresh = false;
+        const expired: number[] = [];
 
-        countdownElements.forEach((element) => {
+        countdownElements.forEach((element, index) => {
           if (element.dataset.type === 'hotp') return;
           let remaining = Number.parseInt(element.dataset.remaining || '0', 10) - 1;
           if (remaining <= 0) {
             remaining = 0;
-            needRefresh = true;
+            expired.push(index);
           }
 
           element.dataset.remaining = remaining.toString();
@@ -455,25 +548,16 @@ export default defineContentScript({
           element.classList.toggle('openpass-countdown-urgent', remaining <= 5);
         });
 
-        if (!needRefresh) {
-          return;
-        }
+        if (!expired.length) return;
 
         window.clearInterval(intervalId);
+        const refreshed = await previewCodes(expired.map(index => matches[index]));
+        if (!selector.isConnected) return;
 
         const codeValues = selector.querySelectorAll<HTMLElement>('.openpass-code-value');
-        for (let index = 0; index < matches.length; index += 1) {
-          if (matches[index].type === 'hotp') continue;
-          try {
-            const response = await safeSendMessage({
-              action: 'generateCode',
-              id: matches[index].id
-            });
-
-            if (!response) {
-              continue;
-            }
-
+        for (const index of expired) {
+          const response = refreshed.get(matches[index].id ?? '');
+          if (response) {
             codeValues[index].textContent = formatCode(response.code);
             countdownElements[index].dataset.remaining = response.remainingSeconds.toString();
             countdownElements[index].textContent = `${response.remainingSeconds}s`;
@@ -481,9 +565,7 @@ export default defineContentScript({
               'openpass-countdown-warning',
               'openpass-countdown-urgent'
             );
-          } catch (error) {
-            console.error('OpenPass: 刷新验证码失败', error);
-          }
+          } else codeValues[index].textContent = '------';
         }
 
         startCountdown(selector, matches);
@@ -543,21 +625,11 @@ export default defineContentScript({
       let html = '<div class="openpass-selector-header">选择要填充的密钥</div>';
       html += '<div class="openpass-selector-list">';
 
-      const codesData: Array<GenerateCodeResponse | null> = [];
-      for (const secret of matches) {
-        try {
-          const response = await safeSendMessage({
-            action: 'generateCode',
-            id: secret.id
-          });
-          codesData.push(response);
-        } catch {
-          codesData.push(null);
-        }
-      }
+      const codesData = await previewCodes(matches);
+      if (!button.isConnected || document.hidden) return;
 
       matches.forEach((secret, index) => {
-        const codeData = codesData[index];
+        const codeData = codesData.get(secret.id ?? '');
         const code = codeData?.code || '------';
         const remaining = codeData?.remainingSeconds ?? 0;
         const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]!));
@@ -609,7 +681,7 @@ export default defineContentScript({
     }
 
     async function fillCode(inputs: HTMLInputElement[], button: HTMLDivElement) {
-      const matches = getMatchingSecrets();
+      const matches = currentSecrets;
 
       if (matches.length === 0) {
         showToast('未找到当前网站的密钥', 'error');
@@ -624,14 +696,6 @@ export default defineContentScript({
       await doFillCode(inputs, button, matches[0]);
     }
 
-    function updateAllButtons() {
-      if (getMatchingSecrets().length === 0) {
-        removeAllButtons();
-        return;
-      }
-      detectInputs();
-    }
-
     function removeGroupButton(anchor: HTMLInputElement) {
       const entry = groupButtons.get(anchor);
       if (!entry) {
@@ -643,6 +707,7 @@ export default defineContentScript({
     }
 
     function showToast(message: string, type = 'default', duration = 2000) {
+      injectStyles();
       const oldToast = document.querySelector('.openpass-toast');
       oldToast?.remove();
 
@@ -667,6 +732,12 @@ export default defineContentScript({
       void fetchSecrets().catch(console.error);
 
       chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+        if (request.action === 'vaultChanged') {
+          void fetchSecrets().catch(console.error);
+          return;
+        }
+        if (!document.body) return;
+
         if (request.action === 'getPageQrSources' && sender.id === chrome.runtime.id) {
           void readPageQrSources().then(sendResponse, () => sendResponse([]));
           return true;
@@ -675,9 +746,7 @@ export default defineContentScript({
           void readQrImageSource(request.srcUrl).then(sendResponse, () => sendResponse(null));
           return true;
         }
-        if (request.action === 'vaultChanged') {
-          void fetchSecrets().catch(console.error);
-        } else if (request.action === 'showQrCandidates' && Array.isArray(request.candidates)) {
+        if (request.action === 'showQrCandidates' && Array.isArray(request.candidates)) {
           showQrCandidates(request.candidates as QrScanCandidate[]);
         } else if (request.action === 'startQrSelection') {
           startQrSelection(String(request.message || '将鼠标移到二维码上并点击，也可拖动框选'));
@@ -688,22 +757,29 @@ export default defineContentScript({
         }
       });
 
-      chrome.storage.onChanged.addListener((changes) => {
-        if (changes.encryptedSecrets || changes.sessionExpiresAt) {
-          void fetchSecrets().catch(console.error);
-        }
+      ctx.addEventListener(window, 'popstate', onUrlChange);
+      ctx.addEventListener(window, 'hashchange', onUrlChange);
+      window.navigation?.addEventListener('currententrychange', onUrlChange, { signal: ctx.signal });
+      if (document.readyState === 'loading') {
+        // A field's label or submit control may be parsed after its first scan.
+        ctx.addEventListener(document, 'DOMContentLoaded', () => scheduleDetection(), { once: true });
+      }
+      ctx.addEventListener(document, 'focusin', (event) => {
+        const input = event.target;
+        if (window.location.href !== currentUrl) onUrlChange();
+        else if (input instanceof HTMLInputElement &&
+            !detectedGroups.some(group => group.inputs.includes(input))) scheduleDetection();
       });
-
-      window.setInterval(() => { void fetchSecrets().catch(console.error); }, 30000);
-      observeUrlChange();
-      startDetection();
+      ctx.addEventListener(document, 'visibilitychange', handleVisibilityChange);
+      ctx.onInvalidated(() => {
+        fetchRevision++;
+        stopDetection();
+        removeAllButtons();
+        closeQrOverlay();
+      });
     }
 
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', init);
-    } else {
-      init();
-    }
+    init();
   }
 });
 

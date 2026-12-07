@@ -29,6 +29,31 @@ const emit = defineEmits<Emits>();
 const groups = computed(() => getAccountGroups(secretStore.secrets));
 const filteredSecrets = computed(() => secretStore.filteredSecrets);
 const organizing = ref(false);
+const visibleIds = shallowRef<Set<string> | null>(typeof IntersectionObserver === 'function' ? new Set() : null);
+const previewRows = new Map<string, HTMLElement>();
+const visibleAccounts = computed(() => {
+  const ids = visibleIds.value;
+  return ids ? filteredSecrets.value.filter(account => ids.has(account.id)) : filteredSecrets.value;
+});
+let previewObserver: IntersectionObserver | undefined;
+
+function observePreviewRow(id: string, element: unknown) {
+  if (!visibleIds.value) return;
+  const oldRow = previewRows.get(id);
+  if (oldRow === element) return;
+  if (oldRow) previewObserver?.unobserve(oldRow);
+  if (element instanceof HTMLElement) {
+    previewRows.set(id, element);
+    previewObserver?.observe(element);
+  } else {
+    previewRows.delete(id);
+    if (visibleIds.value.has(id)) {
+      const next = new Set(visibleIds.value);
+      next.delete(id);
+      visibleIds.value = next;
+    }
+  }
+}
 
 async function toggleFavorite(secret: Secret) {
   if (organizing.value) return;
@@ -60,10 +85,10 @@ function refreshCodes() {
   window.clearTimeout(refreshTimer);
   const next: Record<string, CodePreview> = Object.create(null);
   const now = Date.now();
-  if (document.visibilityState === 'visible' && (authStore.expiresAt ?? 0) > now && filteredSecrets.value.length) {
+  if (document.visibilityState === 'visible' && (authStore.expiresAt ?? 0) > now && visibleAccounts.value.length) {
     const seconds = Math.floor(now / 1000);
     let hasTotp = false;
-    for (const account of filteredSecrets.value) {
+    for (const account of visibleAccounts.value) {
       const isHotp = account.type === 'hotp';
       const period = account.period ?? 30;
       const step = isHotp ? account.counter ?? 0 : Math.floor(seconds / period);
@@ -84,12 +109,26 @@ function refreshCodes() {
   codeData.value = next;
 }
 
-watch([filteredSecrets, () => authStore.expiresAt], refreshCodes);
+watch([visibleAccounts, () => authStore.expiresAt], refreshCodes);
 onMounted(() => {
+  if (visibleIds.value) {
+    previewObserver = new IntersectionObserver(entries => {
+      const next = new Set(visibleIds.value);
+      for (const entry of entries) {
+        const id = (entry.target as HTMLElement).dataset.previewAccount;
+        if (!id || previewRows.get(id) !== entry.target) continue;
+        if (entry.isIntersecting) next.add(id);
+        else next.delete(id);
+      }
+      visibleIds.value = next;
+    });
+    previewRows.forEach(row => previewObserver?.observe(row));
+  }
   refreshCodes();
   document.addEventListener('visibilitychange', refreshCodes);
 });
 onUnmounted(() => {
+  previewObserver?.disconnect();
   window.clearTimeout(refreshTimer);
   document.removeEventListener('visibilitychange', refreshCodes);
 });
@@ -188,6 +227,9 @@ function openSite(site: string) {
           <tr
             v-for="(secret, index) in filteredSecrets"
             :key="secret.id"
+            :ref="element => observePreviewRow(secret.id, element)"
+            v-memo="[secret, index === selectedIndex, organizing, codeData[secret.id]]"
+            :data-preview-account="secret.id"
             class="cursor-pointer transition-colors"
             :class="index === selectedIndex ? 'bg-primary-50 ring-1 ring-inset ring-primary-200' : 'hover:bg-gray-50'"
           >

@@ -6,6 +6,7 @@ import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts';
 import Sidebar from '@/components/manager/Sidebar.vue';
 import SecretTable from '@/components/manager/SecretTable.vue';
 import type { Secret } from '@/stores/secrets';
+import { TOTP } from '@/utils/totp';
 import { showToast } from '@/utils/ui';
 
 const SecretModal = defineAsyncComponent(() => import('@/components/manager/SecretModal.vue'));
@@ -150,7 +151,6 @@ const shortcuts = useKeyboardShortcuts({
   onCopy: async () => {
     const selectedSecret = getSelectedSecret();
     if (currentPage.value === 'secrets' && selectedSecret) {
-      const { TOTP } = await import('@/utils/totp');
       const result = await TOTP.generateCode(selectedSecret, 6, {}, true);
       await TOTP.copyToClipboard(result.code);
       showToast('验证码已复制', 'success');

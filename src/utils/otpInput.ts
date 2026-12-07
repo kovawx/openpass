@@ -14,6 +14,7 @@ export interface OtpInputSignals {
   isCodeStep?: boolean;
   /** 只允许当前字段或明确关联的分组说明，不包含整张表单的文本。 */
   contextText?: string;
+  mfaMethod?: Exclude<CodeSource, 'image'>;
   hasAdjacentImage?: boolean;
 }
 
@@ -186,6 +187,7 @@ export function classifyOtpInput(signals: OtpInputSignals): OtpInputClassificati
     .join(' ');
   const contextText = normalize(signals.contextText);
   const evidence = [...sourceEvidence(fieldText, 'field'), ...sourceEvidence(contextText, 'local')];
+  if (signals.mfaMethod) evidence.push({ source: signals.mfaMethod, scope: 'local' });
   const source = resolveSource(evidence);
   const autocomplete = (signals.autocomplete || '').toLowerCase().split(/\s+/);
   const credentialAutocomplete = autocomplete.some((token) =>

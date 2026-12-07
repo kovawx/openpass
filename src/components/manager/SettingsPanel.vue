@@ -145,35 +145,37 @@ onMounted(async () => {
 onUnmounted(() => chrome.storage.onChanged.removeListener(handleCloudStatusChange));
 
 async function loadAllSettings() {
-  const deviceOtp = await chrome.storage.local.get<{ deviceOtpEnabled?: boolean }>(['deviceOtpEnabled']);
+  const [deviceOtp, backupSettings, backupStatus, encryptionResult, cloud, storedCloudStatus, cloudCredentials] = await Promise.all([
+    chrome.storage.local.get<{ deviceOtpEnabled?: boolean }>(['deviceOtpEnabled']),
+    autoBackup.loadSettings(),
+    loadLocalBackupStatus(),
+    getBackupEncryptionSettings(),
+    loadCloudBackupSettings(),
+    loadCloudBackupStatus(),
+    chrome.storage.local.get<{ encryptedCloudBackupSecrets?: string }>(['encryptedCloudBackupSecrets'])
+  ]);
   deviceOtpEnabled.value = deviceOtp.deviceOtpEnabled !== false;
-  await autoBackup.loadSettings();
-  enableAutoBackup.value = autoBackup.settings.value.enableAutoBackup;
-  backupFrequency.value = autoBackup.settings.value.backupFrequency;
-  enableLocalSnapshot.value = autoBackup.settings.value.enableLocalSnapshot;
-  enableDirectoryBackup.value = autoBackup.settings.value.enableDirectoryBackup;
-  backupFileDestination.value = autoBackup.settings.value.backupFileDestination;
-  backupDownloadDirectory.value = autoBackup.settings.value.backupDownloadDirectory;
-  localBackupStatus.value = await loadLocalBackupStatus();
-  lastBackupTime.value = autoBackup.settings.value.lastBackupTime;
-  nextBackupTime.value = autoBackup.settings.value.nextBackupTime;
-
-  directoryInfo.value = await autoBackup.getDirectoryInfo();
-
-  const encryptionResult = await getBackupEncryptionSettings();
+  enableAutoBackup.value = backupSettings.enableAutoBackup;
+  backupFrequency.value = backupSettings.backupFrequency;
+  enableLocalSnapshot.value = backupSettings.enableLocalSnapshot;
+  enableDirectoryBackup.value = backupSettings.enableDirectoryBackup;
+  backupFileDestination.value = backupSettings.backupFileDestination;
+  backupDownloadDirectory.value = backupSettings.backupDownloadDirectory;
+  localBackupStatus.value = backupStatus;
+  lastBackupTime.value = backupSettings.lastBackupTime;
+  nextBackupTime.value = backupSettings.nextBackupTime;
   enableBackupEncryption.value = encryptionResult.enableBackupEncryption;
   useMasterPasswordForBackup.value = encryptionResult.useMasterPasswordForBackup;
-  cloudSettings.value = await loadCloudBackupSettings();
-  cloudStatus.value = await loadCloudBackupStatus();
-  const cloudCredentials = await chrome.storage.local.get<{ encryptedCloudBackupSecrets?: string }>([
-    'encryptedCloudBackupSecrets'
-  ]);
+  cloudSettings.value = cloud;
+  cloudStatus.value = storedCloudStatus;
   hasStoredCloudCredentials.value = typeof cloudCredentials.encryptedCloudBackupSecrets === 'string';
   cloudConfigExpanded.value = !hasStoredCloudCredentials.value;
-  await refreshCloudPasswordChoice();
-
   isInitialized.value = true;
-  if (hasStoredCloudCredentials.value) await loadCloudVersions();
+
+  void autoBackup.getDirectoryInfo().then(info => { directoryInfo.value ??= info; })
+    .catch(error => showToast(getErrorMessage(error, '读取备份目录失败'), 'error'));
+  if (hasStoredCloudCredentials.value) void loadCloudVersions();
+  await refreshCloudPasswordChoice();
 }
 
 async function saveDeviceOtpSettings() {

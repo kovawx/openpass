@@ -1,5 +1,5 @@
 import CryptoUtils, { type VaultKey } from './crypto';
-import { assertSessionKey, decryptSessionData, getSessionVaultKey, getValidSessionKey, requireSessionKey } from './session';
+import { assertSessionKey, decryptSessionData, getSessionVaultKey, getValidSession, getValidSessionKey } from './session';
 import { encryptDailyVault, hasDailyWriteKey, prepareDailyWriteKeys, retainDailyWriteKeys } from './deviceVaultWrite';
 import { encryptedBackupFields, getBackupEncryptionSettings } from './backup';
 import { normalizeOtpSettings, type OtpSettings } from './otp';
@@ -95,6 +95,7 @@ export function mergeHotpCounters(...ledgers: Array<Record<string, number> | und
 
 export async function applyHotpCounters(secrets: VaultSecret[], ledger?: Record<string, number>) {
   const counters = mergeHotpCounters(ledger);
+  if (!secrets.some(entry => entry.type === 'hotp')) return { secrets, counters };
   const ids = await Promise.all(secrets.map(async (entry) => entry.type !== 'hotp' ? null
     : Array.from(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(entry.secret))))
       .map((byte) => byte.toString(16).padStart(2, '0')).join('')));
@@ -121,20 +122,23 @@ export function normalizeVaultSecrets(value: unknown): VaultSecret[] {
   });
 }
 
-export async function readVault(key = undefined as string | undefined) {
-  const sessionKey = key ?? await requireSessionKey();
-  await assertSessionKey(sessionKey);
+export async function readVault(key?: string) {
+  const session = await getValidSession();
+  if (!session) throw new Error('会话已锁定，请先解锁 OpenPass');
+  if (key !== undefined && session.key !== key) throw new Error('会话已变更，请重新操作');
   const data = await chrome.storage.local.get<{ encryptedSecrets?: string; hotpCounters?: Record<string, number> }>(['encryptedSecrets', 'hotpCounters']);
   const ciphertext = data.encryptedSecrets;
   let secrets: VaultSecret[] = [];
   if (ciphertext) {
-    const plaintext = CryptoUtils.isVaultCiphertext(ciphertext)
-      ? await CryptoUtils.decryptVault(ciphertext, await requireVaultKey(sessionKey))
-      : await CryptoUtils.decrypt(ciphertext, sessionKey);
+    const isVaultV2 = CryptoUtils.isVaultCiphertext(ciphertext);
+    if (isVaultV2 && !session.vaultKey) throw new Error('请重新输入主密码解锁密钥库');
+    const plaintext = session.vaultKey && isVaultV2
+      ? await CryptoUtils.decryptVault(ciphertext, session.vaultKey)
+      : await CryptoUtils.decrypt(ciphertext, session.key);
     secrets = normalizeVaultSecrets(JSON.parse(plaintext));
   }
   const adjusted = await applyHotpCounters(secrets, data.hotpCounters);
-  await assertSessionKey(sessionKey);
+  await assertSessionKey(session.key);
   return adjusted.secrets;
 }
 
@@ -261,10 +265,9 @@ export async function rekeyMasterData(state: Record<string, unknown>, password: 
 /** Authenticate before publishing any session. Replace legacy state in one storage commit. */
 export async function migrateLegacyVault(password: string, initialize = false) {
   const [data, settings] = await Promise.all([
-    chrome.storage.local.get(['secrets', 'encryptedSecrets', 'pendingSecret', 'backupSnapshots', 'hotpCounters', 'sitesList',
+    chrome.storage.local.get(['secrets', 'encryptedSecrets', 'pendingSecret', 'hotpCounters', 'sitesList',
       'deviceOtpEnabled', 'deviceOtpRevision', 'deviceOtpKey', 'encryptedDeviceOtpSecrets', 'encryptedSecretsForBackup',
-      'masterPasswordHash', 'masterPasswordSalt', 'isSetupComplete',
-      'encryptedBackupPassword', 'encryptedCloudBackupSecrets', 'encryptedPendingSecret']),
+      'masterPasswordHash', 'masterPasswordSalt', 'isSetupComplete']),
     getBackupEncryptionSettings()
   ]);
   const ciphertext = data.encryptedSecrets;
@@ -316,8 +319,10 @@ export async function migrateLegacyVault(password: string, initialize = false) {
   const ledger = data.hotpCounters as Record<string, number> | undefined;
   const adjusted = secrets.some(entry => entry.type === 'hotp') ? await applyHotpCounters(secrets, ledger) : null;
   const countersChanged = adjusted?.secrets.some((entry, index) => entry.counter !== secrets[index].counter);
-  const updates = migrating ? await rekeyMasterData(data, password, vaultKey) : {};
   if (migrating || !deviceReady || !backupReady || !indexReady || countersChanged || data.pendingSecret) {
+    const updates = migrating ? await rekeyMasterData(await chrome.storage.local.get([
+      'encryptedBackupPassword', 'encryptedCloudBackupSecrets', 'encryptedPendingSecret', 'backupSnapshots'
+    ]), password, vaultKey) : {};
     const current = adjusted ?? { secrets, counters: mergeHotpCounters(ledger) };
     const payload = JSON.stringify(current.secrets);
     const sealed = await CryptoUtils.encryptVault(payload, vaultKey);

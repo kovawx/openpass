@@ -1,5 +1,7 @@
 export const SESSION_TIMEOUT = 15 * 60 * 1000;
 export const SESSION_ALARM = 'openpass-session-expiry';
+export const UNLOCK_TIMEOUT = 15000;
+export const UNLOCK_TIMEOUT_MESSAGE = '解锁超时，请重试。若仍超时，可在扩展管理中重新启用 OpenPass。';
 
 export interface ActiveSession {
   key: string;

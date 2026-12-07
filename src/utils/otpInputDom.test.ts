@@ -12,6 +12,36 @@ function codeInputs(count: number) {
 }
 
 describe('实际 DOM 的字段范围', () => {
+  it('识别 MFA 方法下拉框当前选中的验证器输入，保留短信和邮件的边界', () => {
+    const inputs = page(`<form>
+      <h2>MFA 多因子认证</h2>
+      <select name="mfa_type">
+        <option value="otp" selected>OTP</option>
+        <option value="sms">短信</option>
+        <option value="email">邮件</option>
+      </select>
+      <div id="mfa-otp"><input name="code" autocomplete="off" placeholder="虚拟 MFA 验证码"></div>
+      <div id="mfa-sms" style="display:none"><input disabled placeholder="验证码"></div>
+      <div id="mfa-email" style="display:none"><input disabled placeholder="验证码"></div>
+      <button>下一步</button>
+    </form>`);
+    expect(detectOtpInputGroups(inputs).map(group => group.anchor)).toEqual([inputs[0]]);
+    inputs[0].placeholder = '验证码';
+    expect(detectOtpInputGroups(inputs).map(group => group.anchor)).toEqual([inputs[0]]);
+
+    const method = document.querySelector('select')!;
+    for (const alternate of ['sms', 'email']) {
+      method.value = alternate;
+      inputs[0].disabled = true;
+      const current = inputs.find(input => input.parentElement?.id === `mfa-${alternate}`)!;
+      current.disabled = false;
+      current.name = 'code';
+      current.autocomplete = 'one-time-code';
+      expect(detectOtpInputGroups([current])).toEqual([]);
+      current.disabled = true;
+    }
+  });
+
   it('截图中的登录表单：账号、密码、图片验证码都不显示 OTP 按钮', () => {
     const inputs = page(`<form>
       <h1>Garvee 管理系统</h1>
