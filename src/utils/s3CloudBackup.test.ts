@@ -184,6 +184,21 @@ describe('S3 cloud backup transport', () => {
     expect(latestInput.IfMatch).toBe('observed-etag');
   });
 
+  it('revalidates local state after uploading history and before replacing latest', async () => {
+    const backup: BackupData = {
+      format: 'openpass-backup', formatVersion: 1, appVersion: '0.3.3',
+      exportTime: '2026-07-21T00:00:00.000Z', count: 0, encrypted: false, secrets: []
+    };
+    sdk.send.mockResolvedValueOnce({ ETag: 'history-etag' });
+    const validate = vi.fn<() => Promise<void>>()
+      .mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Local state changed'));
+
+    await expect(uploadBackupToS3(backup, 'master-password', 'observed-etag', false, validate)).rejects.toThrow('Local state changed');
+    expect(validate).toHaveBeenCalledTimes(2);
+    expect(sdk.send).toHaveBeenCalledTimes(1);
+    expect(sdk.send.mock.calls[0][0].input.Key).toContain('/objects/');
+  });
+
   it('recognizes S3 precondition failures as conflicts', () => {
     expect(isCloudBackupConflict({ $metadata: { httpStatusCode: 412 } })).toBe(true);
     const error = new Error('conflict');

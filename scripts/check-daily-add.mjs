@@ -13,6 +13,17 @@ const downloads = join(fixture, 'downloads');
 const extension = join(fixture, 'extension');
 await mkdir(join(profile, 'Default'), { recursive: true }); await mkdir(downloads);
 await cp(resolve('.output/chrome-mv3'), extension, { recursive: true });
+const contentPath = join(extension, 'content-scripts', 'content.js');
+await writeFile(contentPath, `
+  {
+    const queryAll = document.querySelectorAll.bind(document);
+    let scans = 0;
+    document.querySelectorAll = selector => {
+      if (selector === 'input' && document.documentElement) document.documentElement.dataset.openpassTestScans = String(++scans);
+      return queryAll(selector);
+    };
+  }
+` + await readFile(contentPath, 'utf8'));
 await writeFile(join(extension, 'fixture.html'), '<!doctype html><title>Isolated setup fixture</title>');
 const manifest = JSON.parse(await readFile(join(extension, 'manifest.json'), 'utf8'));
 manifest.permissions.push('downloads'); // fixture-only pregrant for backup completion
@@ -68,7 +79,7 @@ const openPopup = async (browser, worker) => {
   await worker.evaluate(() => chrome.action.openPopup());
   const target = await browser.waitForTarget(target => target.url().endsWith('/popup.html'));
   // Chrome exposes its native extension popup as an "other" target.
-  const page = await target.asPage(); await page.waitForSelector('button[aria-label="点选二维码"]');
+  const page = await target.asPage(); await page.waitForSelector('button[aria-label="点选二维码"]:enabled');
   return page;
 };
 const fixturePage = async (browser, origin) => { const page = await browser.newPage(); await page.goto(origin + '/fixture.html'); return page; };
@@ -105,7 +116,7 @@ try {
   // after worker startup. Exclude that setup side effect before the scan.
   for (const page of await browser.pages()) if (page.url().startsWith(origin)) await page.close();
   await github.bringToFront();
-  // Target the fixture explicitly while waiting for document_idle injection;
+  // Target the fixture explicitly while waiting for content-script setup;
   // installation can briefly activate an onboarding tab in the meantime.
   await worker.evaluate(async expectedUrl => {
     for (let attempt = 0; attempt < 100; attempt++) {
@@ -205,6 +216,30 @@ try {
   console.log('TOOLBAR_TIMING', JSON.stringify({ shellMs: scanTiming.toolbarShellMs, matchedCodeMs: scanTiming.toolbarMatchedCodeMs }));
   await popup.close(); await github.type('#otp', code); await github.click('#verify');
   assert.equal(await github.$eval('body', el => el.dataset.confirmed), code);
+  await github.$eval('#otp', input => {
+    const panel = document.createElement('section');
+    input.before(panel);
+    panel.append(input);
+    input.autocomplete = 'one-time-code';
+  });
+  const fillButton = '.openpass-float-btn';
+  await github.waitForSelector(fillButton);
+  const countLayoutScans = await github.evaluate(async () => {
+    const count = () => Number(document.documentElement.dataset.openpassTestScans);
+    const original = count();
+    for (let index = 0; index < 8; index++) {
+      document.body.style.paddingLeft = index % 2 ? '2px' : '';
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }
+    return count() - original;
+  });
+  assert.equal(countLayoutScans, 0, 'Layout styling must not reclassify the page inputs');
+  await github.$eval('#otp', input => { input.value = ''; input.parentElement.hidden = true; });
+  await github.waitForSelector(fillButton, { hidden: true });
+  await github.$eval('#otp', input => { input.parentElement.hidden = false; });
+  await github.waitForSelector(fillButton);
+  await github.$eval(fillButton, button => button.click());
+  await github.waitForFunction(() => /^\d{6}$/.test(document.querySelector('#otp').value));
   await ensureNoNavigation(browser);
   const controller = await fixturePage(browser, origin);
   const protectedResult = await controller.evaluate(() => chrome.runtime.sendMessage({ action: 'setDeviceOtpEnabled', enabled: false }));
@@ -400,15 +435,86 @@ try {
   assert.ok(withBackups.some(entry => entry.site === 'aegis.example'));
   assert.ok(withBackups.some(entry => entry.site === 'twofas.example'));
 
+  await popup.close();
+  const jumpHost = 'idc.starmerx.com';
+  const jumpUrl = `https://${jumpHost}/core/auth/login/mfa/?next=%2Fluna%2F`;
+  for (const site of [`https://${jumpHost}`, 'jms.yt.starmerx.com']) {
+    const added = await controller.evaluate(site => chrome.runtime.sendMessage({
+      action: 'appendAccount', account: { site, secret: 'JBSWY3DPEHPK3PXP' }
+    }), site);
+    assert.equal(added.success, true);
+  }
+  const jump = await browser.newPage();
+  const deferredScriptUrl = new URL('/openpass-fixture-deferred.js', jumpUrl).href;
+  let releaseDeferredScript;
+  const deferredScript = new Promise(resolve => { releaseDeferredScript = resolve; });
+  await jump.setRequestInterception(true);
+  jump.on('request', async request => {
+    if (request.url() === deferredScriptUrl) {
+      await deferredScript;
+      await request.respond({ status: 200, contentType: 'text/javascript', body: `
+        document.querySelector('#late-code-step').append(document.createElement('button'));
+        document.body.dataset.deferredLoaded = 'yes';
+      ` });
+      return;
+    }
+    if (request.url() !== jumpUrl) return request.abort();
+    return request.respond({
+      status: 200, contentType: 'text/html; charset=utf-8', body: `<!doctype html><title>MFA</title>
+      <script defer src="${deferredScriptUrl}"></script>
+      <form>
+        <select name="mfa_type"><option value="email">邮件</option><option value="otp" selected>OTP</option></select>
+        <div id="mfa-email" hidden><input name="code" placeholder="验证码" autocomplete="one-time-code"></div>
+        <div id="mfa-otp"><input name="code" placeholder="验证码" autocomplete="off"></div>
+        <button>下一步</button>
+      </form>
+      <form id="late-code-step"><input name="code" placeholder="验证码"></form>
+      <script>
+        document.querySelector('select').addEventListener('change', ({ target }) => {
+          document.getElementById('mfa-email').hidden = target.value !== 'email';
+          document.getElementById('mfa-otp').hidden = target.value !== 'otp';
+        });
+      </script>`
+    });
+  });
+  await jump.bringToFront();
+  const jumpLoaded = jump.goto(jumpUrl, { waitUntil: 'domcontentloaded' });
+  try {
+    await jump.waitForSelector(fillButton, { visible: true, timeout: 8000 });
+    assert.equal(await jump.$eval('body', body => body.dataset.deferredLoaded), undefined);
+  } finally {
+    releaseDeferredScript();
+    await jumpLoaded;
+  }
+  assert.equal(await jump.$eval('body', body => body.dataset.deferredLoaded), 'yes');
+  await jump.waitForFunction(button => document.querySelectorAll(button).length === 2, {}, fillButton);
+  await jump.$eval('#late-code-step', form => form.remove());
+  await jump.waitForFunction(button => document.querySelectorAll(button).length === 1, {}, fillButton);
+  await jump.$eval(fillButton, button => button.click());
+  const pickerSites = '.openpass-selector-site';
+  await jump.waitForSelector(pickerSites);
+  assert.deepEqual(await jump.$$eval(pickerSites, items => items.map(item => item.textContent)), [
+    `https://${jumpHost}`, 'jms.yt.starmerx.com'
+  ]);
+  await jump.click('.openpass-selector-item:first-child');
+  await jump.waitForFunction(() => /^\d{6}$/.test(document.querySelector('#mfa-otp input').value));
+  await jump.select('select', 'email');
+  await jump.waitForSelector(fillButton, { hidden: true });
+  await jump.select('select', 'otp');
+  await jump.waitForSelector(fillButton);
+  await jump.close();
+
   const report = { browser: await browser.version(), fixture, scanTiming, qrSourceRetained: true, popupDraftRetained: true, qrElementPicker: true,
     appendedWithoutManagementSession: true, originalMetadataPreserved: true, syntheticWebsiteConfirmed: true,
     managementStillProtected: true, inlineInitializationResumed: true, backupIncludesAllAccounts: true,
     clipboardUrl: true, clipboardImage: true, imageAddress: true, batchImportedInPopup: true,
-    aegisImportedInPopup: true, encrypted2FasImportedInPopup: true, sharedImagePreviewLeftVaultUntouched: true };
+    aegisImportedInPopup: true, encrypted2FasImportedInPopup: true, sharedImagePreviewLeftVaultUntouched: true,
+    jumpServerMfaAutofill: true, mfaButtonBeforeDeferredScript: true };
   await writeFile(join(fixture, 'report.json'), JSON.stringify(report, null, 2));
   console.log('PASS: isolated real extension restart, password-free scan/preview/add, original page and popup draft retained, synthetic website confirmation, management denial and complete encrypted backup.');
   console.log('PASS: pasted OTP URL, clipboard image, image address and Google Authenticator batch stay in the popup.');
   console.log('PASS: a shared image can be previewed and copied without permission to manage the vault or retention after popup closure.');
   console.log('PASS: Aegis and password-protected 2FAS file imports stay in the popup.');
+  console.log('PASS: JumpServer MFA offers autofill before a pending deferred script, then fills only the active OTP method.');
   console.log(JSON.stringify(report));
 } finally { await browser?.close(); }

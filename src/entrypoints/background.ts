@@ -10,7 +10,7 @@ import { readVault, writeVault, normalizeVaultSecrets, mergeHotpCounters, applyH
   migrateLegacyVault, rekeyMasterData, VaultAuthenticationError, type VaultSecret } from '@/utils/vault';
 import { hasDailyWriteKey, prepareDailyWriteKeys, retainDailyWriteKeys } from '@/utils/deviceVaultWrite';
 import { decryptSessionData, encryptSessionData, getSessionVaultKey, getValidSession, getValidSessionKey,
-  publishVaultSession, requireSessionKey, assertSessionKey, SESSION_ALARM } from '@/utils/session';
+  publishVaultSession, requireSessionKey, assertSessionKey, SESSION_ALARM, UNLOCK_TIMEOUT_MESSAGE } from '@/utils/session';
 import {
   type BackupData,
   createBackupData,
@@ -102,6 +102,10 @@ const CLOUD_BACKUP_RETRY_ALARM_NAME = 'openpass-cloud-backup-retry';
 const CLOUD_BACKUP_PULL_ALARM_NAME = 'openpass-cloud-backup-pull';
 const CLOUD_BACKUP_RETRY_MINUTES = [5, 15, 60, 180];
 
+class CloudLocalStateChangedError extends Error {
+  constructor() { super('同步期间本地数据已更新，将重新同步'); }
+}
+
 const BACKUP_INTERVALS: Record<BackupFrequency, number> = {
   every5min: 5 * 60 * 1000,
   daily: 24 * 60 * 60 * 1000,
@@ -112,17 +116,43 @@ const BACKUP_INTERVALS: Record<BackupFrequency, number> = {
 export default defineBackground(() => {
   installGlobalRuntimeErrorListeners('background', self as unknown as ErrorEventTarget);
 
-  // 所有密钥写入及云端合并串行处理，逐次验证会话。
+  // 密钥库的本地读改写串行，文件写入和云端请求在队列外等待。
   let vaultOperation: Promise<unknown> = Promise.resolve();
   function withVaultLock<T>(operation: () => Promise<T>): Promise<T> {
     const result = vaultOperation.then(operation);
     vaultOperation = result.catch(() => {});
     return result;
   }
+
+  let localBackupOperation: Promise<unknown> = Promise.resolve();
+  function queueLocalBackup<T>(operation: () => Promise<T>): Promise<T> {
+    const result = localBackupOperation.then(operation);
+    localBackupOperation = result.catch(() => {});
+    return result;
+  }
+
+  async function unlockManagementVault(password: unknown, initialize: boolean, deadline: unknown) {
+    if (typeof password !== 'string' || !password || (initialize && password.length < 6)) throw new Error('主密码格式无效');
+    function checkDeadline() {
+      if (typeof deadline === 'number' && Date.now() >= deadline) throw new Error(UNLOCK_TIMEOUT_MESSAGE);
+    }
+    try {
+      await withVaultLock(async () => {
+        checkDeadline();
+        const key = await migrateLegacyVault(password, initialize);
+        checkDeadline();
+        await publishVaultSession(password, key);
+      });
+      return { success: true };
+    } catch (error) {
+      if (error instanceof VaultAuthenticationError) return { incorrectPassword: true, error: error.message };
+      throw error;
+    }
+  }
+
   const isTrustedPage = (sender: chrome.runtime.MessageSender) =>
     sender.id === chrome.runtime.id && !!sender.url?.startsWith(chrome.runtime.getURL(''));
 
-  let cloudBackupInFlight: Promise<unknown> | null = null;
   let cloudPullInFlight: Promise<unknown> | null = null;
   let backupScheduleUpdate: Promise<void> = Promise.resolve();
 
@@ -140,7 +170,7 @@ export default defineBackground(() => {
         (state.deviceOtpRevision === state.encryptedSecrets && typeof state.encryptedDeviceOtpSecrets === 'string' &&
           await hasDailyWriteKey(state.encryptedSecrets))) return;
     await writeVault(await readVault(key), key);
-    await notifyVaultChanged();
+    void notifyVaultChanged().catch(console.error);
   }).catch((error) => console.error('OpenPass: 初始化验证码免密失败', error));
 
   async function notifyVaultChanged() {
@@ -557,25 +587,14 @@ export default defineBackground(() => {
 
   // 消息监听
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-    const contentActions = ['getSecrets', 'generateCode', 'consumeCode', 'startQrScan', 'scanQrSelection', 'selectQrCandidate', 'checkSetup'];
+    const contentActions = ['getSecrets', 'generateCode', 'previewPageCodes', 'consumeCode', 'startQrScan', 'scanQrSelection', 'selectQrCandidate', 'checkSetup'];
     if (!isTrustedPage(sender) && !contentActions.includes(request.action)) {
       sendResponse({ error: '该操作仅允许在 OpenPass 扩展页面执行' });
       return;
     }
     if (request.action === 'migrateVaultForUnlock' || request.action === 'initializeVault') {
-      void withVaultLock(async () => {
-        const password = request.password;
-        const initialize = request.action === 'initializeVault';
-        if (typeof password !== 'string' || !password || (initialize && password.length < 6)) throw new Error('主密码格式无效');
-        try {
-          const key = await migrateLegacyVault(password, initialize);
-          await publishVaultSession(password, key);
-        } catch (error) {
-          if (error instanceof VaultAuthenticationError) return { incorrectPassword: true, error: error.message };
-          throw error;
-        }
-        return { success: true };
-      }).then(sendResponse, (error) => sendResponse({ error: error.message }));
+      void unlockManagementVault(request.password, request.action === 'initializeVault', request.deadline)
+        .then(sendResponse, (error) => sendResponse({ error: error.message }));
       return true;
     }
     if (request.action === 'setDeviceOtpEnabled') {
@@ -584,7 +603,7 @@ export default defineBackground(() => {
         if (typeof request.enabled !== 'boolean') throw new Error('免密设置格式无效');
         const secrets = await readVault(key);
         await writeVault(secrets, key, { deviceOtpEnabled: request.enabled });
-        await notifyVaultChanged();
+        void notifyVaultChanged().catch(console.error);
         return { success: true };
       }).then(sendResponse, (error) => sendResponse({ error: error.message }));
       return true;
@@ -867,18 +886,20 @@ export default defineBackground(() => {
       return true;
     }
 
-    if (request.action === 'previewAccountCodes') {
-      void withVaultLock(async () => {
+    if (request.action === 'previewAccountCodes' || request.action === 'previewPageCodes') {
+      void (async () => {
         if (!Array.isArray(request.ids) || request.ids.some((id: unknown) => typeof id !== 'string')) throw new Error('账户列表无效');
         const ids = new Set(request.ids);
+        const page = request.action === 'previewPageCodes' ? parseUrl(sender.url || '') : undefined;
+        if (page === null || !ids.size) return { codes: [] };
         const key = await getValidSessionKey();
         const device = key ? null : await readDeviceOtpVault();
         const secrets = key ? await readVault(key) : device!.secrets;
-        const codes = previewCodesForAccounts(secrets.filter(account => ids.has(account.id)));
+        const codes = previewCodesForAccounts(secrets.filter(account => ids.has(account.id) && (!page || isSiteMatched(page, account.site))));
         if (key) await assertSessionKey(key);
         else await assertDeviceOtpAccess(device!.context);
         return { codes };
-      }).then(sendResponse, (error) => sendResponse({ error: error.message }));
+      })().then(sendResponse, (error) => sendResponse({ error: error.message }));
       return true;
     }
 
@@ -928,13 +949,13 @@ export default defineBackground(() => {
       return true;
     }
     if (request.action === 'clearLocalBackupRetry') {
-      void withVaultLock(resetLocalBackupRetry).then(() => sendResponse({ success: true }),
+      void queueLocalBackup(resetLocalBackupRetry).then(() => sendResponse({ success: true }),
         error => sendResponse({ error: error instanceof Error ? error.message : '重置重试失败' }));
       return true;
     }
     if (request.action === 'testAutoBackup') {
       (async () => {
-        sendResponse(await withVaultLock(() => handleAutoBackup(true)));
+        sendResponse(await queueLocalBackup(() => handleAutoBackup(true)));
       })();
       return true;
     }
@@ -953,22 +974,17 @@ export default defineBackground(() => {
     }
 
     if (request.action === 'createChangeBackup') {
-      void (async () => {
-        try {
-          const sessionKey = await getValidSessionKey();
-          if (!sessionKey) throw new Error('请先解锁 OpenPass');
-          const secrets = await readVault(sessionKey);
-          const encryptionSettings = await getBackupEncryptionSettings();
-          const backupPassword = await resolveStoredBackupPassword(sessionKey, encryptionSettings);
-          if (encryptionSettings.enableBackupEncryption && !backupPassword) {
-            throw new Error('无法获取备份密码');
-          }
-          await saveBackupSnapshot(await createBackupData(secrets, backupPassword || sessionKey));
-          sendResponse({ success: true });
-        } catch (error) {
-          sendResponse({ error: error instanceof Error ? error.message : '创建同步快照失败' });
+      void withVaultLock(async () => {
+        const sessionKey = await requireSessionKey();
+        const secrets = await readVault(sessionKey);
+        const encryptionSettings = await getBackupEncryptionSettings();
+        const backupPassword = await resolveStoredBackupPassword(sessionKey, encryptionSettings);
+        if (encryptionSettings.enableBackupEncryption && !backupPassword) {
+          throw new Error('无法获取备份密码');
         }
-      })();
+        await saveBackupSnapshot(await createBackupData(secrets, backupPassword || sessionKey));
+        return { success: true };
+      }).then(sendResponse, error => sendResponse({ error: error instanceof Error ? error.message : '创建同步快照失败' }));
       return true;
     }
 
@@ -1041,18 +1057,27 @@ export default defineBackground(() => {
 
     if (request.action === 'getSecrets') {
       void (async () => {
-        const key = await getValidSessionKey();
+        const trusted = isTrustedPage(sender);
+        const [key, index] = await Promise.all([
+          getValidSessionKey(),
+          trusted ? undefined : chrome.storage.local.get<{ sitesList?: Array<SiteListItem & { id?: string }> }>(['sitesList'])
+        ]);
+        if (Array.isArray(index?.sitesList) && index.sitesList.length &&
+            index.sitesList.every(entry => typeof entry?.id === 'string' && typeof entry.site === 'string')) {
+          const url = parseUrl(sender.url || '');
+          if (!url || !index.sitesList.some(entry => isSiteMatched(url, entry.site))) return { locked: !key, secrets: [] };
+        }
         if (!key) {
           try {
             const { secrets } = await readDeviceOtpVault();
             return { locked: true, otpAvailable: true,
-              secrets: (isTrustedPage(sender) ? secrets : matchSecrets(sender.url || '', secrets)).map(toOtpAccount) };
+              secrets: (trusted ? secrets : matchSecrets(sender.url || '', secrets)).map(toOtpAccount) };
           } catch (error) {
             return { secrets: [], locked: true, otpAvailable: false, message: (error as Error).message };
           }
         }
         const secrets = await readVault(key);
-        if (isTrustedPage(sender)) return { secrets, locked: false };
+        if (trusted) return { secrets, locked: false };
         return { locked: false, secrets: matchSecrets(sender.url || '', secrets)
           .map(({ id, site, name, type, digits, period, algorithm, counter }) => ({ id, site, name, type, digits, period, algorithm, counter })) };
       })().then(sendResponse, (error) => sendResponse({ error: error.message, secrets: [] }));
@@ -1162,91 +1187,41 @@ export default defineBackground(() => {
   }
   async function runBackupCycle() {
     const { enableAutoBackup } = await chrome.storage.local.get(['enableAutoBackup']);
-    if (enableAutoBackup === true) await withVaultLock(() => handleAutoBackup());
+    if (enableAutoBackup === true) await queueLocalBackup(() => handleAutoBackup());
     await synchronizeCloudState().catch((error) => console.error('OpenPass: 备份任务云端同步失败', error));
   }
 
-  async function syncLatestLocalSnapshot(
-    force = false,
-    expectedLatestETag?: string | null
-  ) {
-    if (cloudBackupInFlight) return cloudBackupInFlight;
-
-    cloudBackupInFlight = (async () => {
-      const result = await chrome.storage.local.get<{
-        cloudBackupSettings?: { enabled?: boolean };
-        cloudBackupStatus?: Record<string, unknown>;
+  async function syncLatestLocalSnapshot(key: string, config: string, expectedLatestETag: string) {
+    const { latest, revision } = await withVaultLock(async () => {
+      await assertCloudContext(key, config);
+      const state = await chrome.storage.local.get<{
+        backupSnapshots?: Array<{ data: BackupData<StoredSecret>; timestamp: string }>;
         cloudBackupLastLocalTimestamp?: string;
-        backupSnapshots?: Array<{
-          data: BackupData<StoredSecret>;
-          timestamp: string;
-        }>;
-      }>([
-        'cloudBackupSettings',
-        'cloudBackupStatus',
-        'cloudBackupLastLocalTimestamp',
-        'backupSnapshots'
-      ]);
-
-      if (result.cloudBackupSettings?.enabled !== true) return { skipped: 'disabled' };
-      if (result.cloudBackupStatus?.state === 'conflict') throw new Error('请先解决云端冲突');
-      const latest = Array.isArray(result.backupSnapshots) ? result.backupSnapshots[0] : undefined;
+      }>(['backupSnapshots', 'cloudBackupLastLocalTimestamp']);
+      const latest = state.backupSnapshots?.[0];
       if (!latest?.data) throw new Error('没有可同步的本地快照，请先执行一次备份');
-      if (!force && result.cloudBackupLastLocalTimestamp === latest.timestamp) {
-        return { skipped: 'already-synced' };
-      }
+      return {
+        latest: latest.timestamp === state.cloudBackupLastLocalTimestamp ? null : latest,
+        revision: await readCloudSyncRevision()
+      };
+    });
+    if (!latest) return { skipped: 'already-synced' };
 
-      const sessionKey = await getValidSessionKey();
-      if (!sessionKey) {
-        await chrome.storage.local.set({
-          cloudBackupStatus: {
-            ...(result.cloudBackupStatus || {}),
-            state: 'pending',
-            message: '本地快照已保存，解锁 OpenPass 后将自动上传'
-          }
-        });
-        return { skipped: 'locked' };
-      }
-
-      try {
-        const uploaded = await uploadBackupToS3(
-          latest.data,
-          sessionKey,
-          expectedLatestETag
-        );
-        await applyCloudBackupRetention(sessionKey, uploaded.snapshotKey);
-        await chrome.alarms.clear(CLOUD_BACKUP_RETRY_ALARM_NAME);
-        await chrome.storage.local.set({
-          cloudBackupLastLocalTimestamp: latest.timestamp,
-          cloudBackupLastPulledETag: uploaded.etag,
-          cloudBackupRetryCount: 0
-        });
-        return uploaded;
-      } catch (error) {
-        if (!isCloudBackupConflict(error)) {
-          const retryState = await chrome.storage.local.get<{ cloudBackupRetryCount?: number }>([
-            'cloudBackupRetryCount'
-          ]);
-          const retryCount = Math.min(
-            typeof retryState.cloudBackupRetryCount === 'number'
-              ? retryState.cloudBackupRetryCount + 1
-              : 1,
-            CLOUD_BACKUP_RETRY_MINUTES.length
-          );
-          await chrome.storage.local.set({ cloudBackupRetryCount: retryCount });
-          chrome.alarms.create(CLOUD_BACKUP_RETRY_ALARM_NAME, {
-            delayInMinutes: CLOUD_BACKUP_RETRY_MINUTES[retryCount - 1]
-          });
-        }
-        throw error;
-      }
-    })();
-
-    try {
-      return await cloudBackupInFlight;
-    } finally {
-      cloudBackupInFlight = null;
+    async function validateContext() {
+      await assertCloudSyncRevision(key, config, revision);
+      const state = await chrome.storage.local.get<{ backupSnapshots?: Array<{ timestamp: string }> }>(['backupSnapshots']);
+      if (state.backupSnapshots?.[0]?.timestamp !== latest?.timestamp) throw new CloudLocalStateChangedError();
     }
+    const uploaded = await uploadBackupToS3(latest.data, key, expectedLatestETag, false, validateContext);
+    await withVaultLock(async () => {
+      await validateContext();
+      await chrome.storage.local.set({
+        cloudBackupLastLocalTimestamp: latest.timestamp, cloudBackupLastPulledETag: uploaded.etag, cloudBackupRetryCount: 0
+      });
+    });
+    await chrome.alarms.clear(CLOUD_BACKUP_RETRY_ALARM_NAME);
+    await applyCloudBackupRetention(key, uploaded.snapshotKey);
+    return uploaded;
   }
 
   type SyncStoredSecret = StoredSecret & SyncSecretLike;
@@ -1286,7 +1261,7 @@ export default defineBackground(() => {
 
   async function synchronizeCloudState(force = false) {
     if (cloudPullInFlight) return cloudPullInFlight;
-    cloudPullInFlight = withVaultLock(async () => {
+    cloudPullInFlight = (async () => {
       const state = await chrome.storage.local.get(['cloudBackupSettings', 'cloudBackupStatus', 'cloudBackupLastPulledETag', 'encryptedCloudBackupSecrets']);
       if (!(state.cloudBackupSettings as { enabled?: boolean })?.enabled) return { skipped: 'disabled' };
       if ((state.cloudBackupStatus as { state?: string })?.state === 'conflict') {
@@ -1298,8 +1273,6 @@ export default defineBackground(() => {
         return { skipped: 'locked' };
       }
       const config = JSON.stringify([state.cloudBackupSettings, state.encryptedCloudBackupSecrets]);
-      const local = normalizeSecretsForSync(await readVault(key), '1970-01-01T00:00:00.000Z');
-      const localTombstones = await loadSecretTombstones();
       let remote;
       try { remote = await downloadLatestBackupStateFromS3<StoredSecret>(key); }
       catch (error) {
@@ -1308,39 +1281,49 @@ export default defineBackground(() => {
       }
       await assertCloudContext(key, config);
       if (remote && !remote.etag) throw new Error('S3 未返回 ETag，无法安全同步');
-      if (remote && !force && remote.etag === state.cloudBackupLastPulledETag) {
-        return syncLatestLocalSnapshot(false, remote.etag);
+      if (remote?.etag && !force && remote.etag === state.cloudBackupLastPulledETag) {
+        return syncLatestLocalSnapshot(key, config, remote.etag);
       }
-      const settings = await getBackupEncryptionSettings();
-      const password = await resolveStoredBackupPassword(key, settings);
-      const remoteSecrets = remote ? await decodeRestoreBackup(remote.backupData, [password || key, key]) : [];
-      const merged = mergeSyncState(local, localTombstones,
-        normalizeSecretsForSync(remoteSecrets, remote?.backupData.exportTime || new Date().toISOString()),
-        remote?.backupData.sync?.tombstones ?? []);
-      const metadata = await getBackupSyncMetadata();
-      const adjusted = await applyHotpCounters(merged.secrets, mergeHotpCounters(metadata.hotpCounters, remote?.backupData.sync?.hotpCounters));
-      const backup = await createBackupData(adjusted.secrets, password || key);
-      backup.sync = { ...metadata, tombstones: merged.tombstones, hotpCounters: adjusted.counters };
+      const { merged, adjusted, backup, revision } = await withVaultLock(async () => {
+        await assertCloudContext(key, config);
+        const local = normalizeSecretsForSync(await readVault(key), '1970-01-01T00:00:00.000Z');
+        const localTombstones = await loadSecretTombstones();
+        const settings = await getBackupEncryptionSettings();
+        const password = await resolveStoredBackupPassword(key, settings);
+        const remoteSecrets = remote ? await decodeRestoreBackup(remote.backupData, [password || key, key]) : [];
+        const merged = mergeSyncState(local, localTombstones,
+          normalizeSecretsForSync(remoteSecrets, remote?.backupData.exportTime || new Date().toISOString()),
+          remote?.backupData.sync?.tombstones ?? []);
+        const metadata = await getBackupSyncMetadata();
+        const adjusted = await applyHotpCounters(merged.secrets, mergeHotpCounters(metadata.hotpCounters, remote?.backupData.sync?.hotpCounters));
+        const backup = await createBackupData(adjusted.secrets, password || key);
+        backup.sync = { ...metadata, tombstones: merged.tombstones, hotpCounters: adjusted.counters };
+        return { merged, adjusted, backup, revision: await readCloudSyncRevision() };
+      });
       // 先条件上传；412 或网络失败时不覆盖本地数据。
-      const uploaded = await uploadBackupToS3(backup, key, remote?.etag ?? null);
-      await assertCloudContext(key, config);
-      await persistMergedSyncState(adjusted.secrets, merged.tombstones, key, adjusted.counters);
-      const snapshots = await chrome.storage.local.get<{ backupSnapshots?: Array<{ timestamp: string }> }>(['backupSnapshots']);
-      await chrome.storage.local.set({ cloudBackupLastPulledETag: uploaded.etag,
-        cloudBackupLastLocalTimestamp: snapshots.backupSnapshots?.[0]?.timestamp,
-        cloudBackupRetryCount: 0 });
+      const validateContext = () => assertCloudSyncRevision(key, config, revision);
+      const uploaded = await uploadBackupToS3(backup, key, remote?.etag ?? null, false, validateContext);
+      await withVaultLock(async () => {
+        await validateContext();
+        await persistMergedSyncState(adjusted.secrets, merged.tombstones, key, adjusted.counters);
+        const snapshots = await chrome.storage.local.get<{ backupSnapshots?: Array<{ timestamp: string }> }>(['backupSnapshots']);
+        await chrome.storage.local.set({ cloudBackupLastPulledETag: uploaded.etag,
+          cloudBackupLastLocalTimestamp: snapshots.backupSnapshots?.[0]?.timestamp,
+          cloudBackupRetryCount: 0 });
+      });
       await chrome.alarms.clear(CLOUD_BACKUP_RETRY_ALARM_NAME);
       await applyCloudBackupRetention(key, uploaded.snapshotKey);
       return { merged: merged.changed, count: merged.secrets.length };
-    });
+    })();
     try { return await cloudPullInFlight; }
     catch (error) {
-      const { cloudBackupStatus } = await chrome.storage.local.get<{ cloudBackupStatus?: Record<string, unknown> }>(['cloudBackupStatus']);
-      if (!isCloudBackupConflict(error) && cloudBackupStatus?.state !== 'conflict') {
-        await chrome.storage.local.set({ cloudBackupStatus: { ...cloudBackupStatus, state: 'error',
+      const { cloudBackupSettings, cloudBackupStatus } = await chrome.storage.local.get<{
+        cloudBackupSettings?: { enabled?: boolean }; cloudBackupStatus?: Record<string, unknown>;
+      }>(['cloudBackupSettings', 'cloudBackupStatus']);
+      if (cloudBackupSettings?.enabled === true && !isCloudBackupConflict(error) && cloudBackupStatus?.state !== 'conflict') {
+        const state = error instanceof CloudLocalStateChangedError ? 'pending' : 'error';
+        await chrome.storage.local.set({ cloudBackupStatus: { ...cloudBackupStatus, state,
           message: error instanceof Error ? error.message : '多设备同步失败' } });
-      }
-      if (!isCloudBackupConflict(error) && cloudBackupStatus?.state !== 'conflict') {
         const retryState = await chrome.storage.local.get<{ cloudBackupRetryCount?: number }>(['cloudBackupRetryCount']);
         const retryCount = Math.min((retryState.cloudBackupRetryCount ?? 0) + 1, CLOUD_BACKUP_RETRY_MINUTES.length);
         await chrome.storage.local.set({ cloudBackupRetryCount: retryCount });
@@ -1348,6 +1331,18 @@ export default defineBackground(() => {
       }
       throw error;
     } finally { cloudPullInFlight = null; }
+  }
+
+  async function readCloudSyncRevision() {
+    const keys = ['encryptedSecrets', 'hotpCounters', 'secretTombstones', 'enableBackupEncryption',
+      'useMasterPasswordForBackup', 'encryptedBackupPassword', 'cloudBackupLastPulledETag'];
+    const state = await chrome.storage.local.get(keys);
+    return JSON.stringify(keys.map(key => state[key]));
+  }
+
+  async function assertCloudSyncRevision(key: string, config: string, revision: string) {
+    await assertCloudContext(key, config);
+    if (await readCloudSyncRevision() !== revision) throw new CloudLocalStateChangedError();
   }
 
   async function assertCloudContext(key: string, config: string) {
@@ -1571,147 +1566,119 @@ export default defineBackground(() => {
       return success ? { success: true, message } : { success: false, error: message };
     };
     try {
-      if (!force) {
-        const checkResult = await checkBackupNeeded();
-        if (!checkResult.needed) {
+      const prepared = await withVaultLock(async () => {
+        if (!force && !(await checkBackupNeeded()).needed) {
           return { success: false, error: '尚未到下一次自动备份时间' };
         }
-      }
+        const settings = await chrome.storage.local.get<{
+          enableAutoBackup?: boolean;
+          backupFrequency?: BackupFrequency;
+          enableLocalSnapshot?: boolean;
+          enableDirectoryBackup?: boolean;
+          encryptedSecrets?: string;
+          encryptedSecretsForBackup?: string;
+          secrets?: StoredSecret[];
+          sitesList?: SiteListItem[];
+          backupDirectory?: string;
+          backupFileDestination?: string;
+          backupDownloadDirectory?: string;
+        }>([
+          'enableAutoBackup', 'backupFrequency', 'enableLocalSnapshot', 'enableDirectoryBackup',
+          'encryptedSecrets', 'encryptedSecretsForBackup', 'secrets', 'sitesList', 'backupDirectory',
+          'backupFileDestination', 'backupDownloadDirectory'
+        ]);
 
-      const settings = await chrome.storage.local.get<{
-        enableAutoBackup?: boolean;
-        backupFrequency?: BackupFrequency;
-        enableLocalSnapshot?: boolean;
-        enableDirectoryBackup?: boolean;
-        encryptedSecrets?: string;
-        encryptedSecretsForBackup?: string;
-        secrets?: StoredSecret[];
-        sitesList?: SiteListItem[];
-        backupDirectory?: string;
-        backupFileDestination?: string;
-        backupDownloadDirectory?: string;
-      }>([
-        'enableAutoBackup',
-        'backupFrequency',
-        'enableLocalSnapshot',
-        'enableDirectoryBackup',
-        'encryptedSecrets',
-        'encryptedSecretsForBackup',
-        'secrets',
-        'sitesList', 'backupDirectory', 'backupFileDestination', 'backupDownloadDirectory'
-      ]);
+        if (settings.enableAutoBackup !== true) return { success: false, error: '自动备份未启用' };
+        frequency = settings.backupFrequency ?? 'weekly';
+        fileEnabled = settings.enableDirectoryBackup === true;
+        if (settings.enableLocalSnapshot === false && !fileEnabled) return report(false, '请至少启用一个备份目标');
 
-      if (settings.enableAutoBackup !== true) {
-        return { success: false, error: '自动备份未启用' };
-      }
-      frequency = settings.backupFrequency ?? 'weekly';
-      fileEnabled = settings.enableDirectoryBackup === true;
-      if (settings.enableLocalSnapshot === false && !fileEnabled) return report(false, '请至少启用一个备份目标');
-
-       const sessionKey = await getValidSessionKey();
-       const encryptionSettings = await getBackupEncryptionSettings();
-       let backupCount = 0;
-       let backupData: BackupData<StoredSecret>;
-
-        const isMasterPasswordFastPath =
-          encryptionSettings.useMasterPasswordForBackup &&
-          typeof settings.encryptedSecrets === 'string';
-        const isCustomPasswordFastPath =
-          encryptionSettings.enableBackupEncryption &&
-          !encryptionSettings.useMasterPasswordForBackup &&
-          typeof settings.encryptedSecretsForBackup === 'string';
-
-
-        // 快速路径：复用已加密的数据，不需要sessionKey，即使会话过期也能备份
-        if (isMasterPasswordFastPath) {
-          backupCount = getStoredSecretCount(settings);
-          backupData = await createMasterPasswordEncryptedBackup(
-            settings.encryptedSecrets!,
-            backupCount
-          );
-        } else if (isCustomPasswordFastPath) {
-          backupCount = getStoredSecretCount(settings);
-          backupData = await createCustomPasswordEncryptedBackup(
-            settings.encryptedSecretsForBackup!,
-            backupCount
-          );
+        const sessionKey = await getValidSessionKey();
+        const encryptionSettings = await getBackupEncryptionSettings();
+        const masterCiphertext = encryptionSettings.useMasterPasswordForBackup ? settings.encryptedSecrets : undefined;
+        const customCiphertext = encryptionSettings.enableBackupEncryption && !encryptionSettings.useMasterPasswordForBackup
+          ? settings.encryptedSecretsForBackup : undefined;
+        let backupData: BackupData<StoredSecret>;
+        if (typeof masterCiphertext === 'string') {
+          backupData = await createMasterPasswordEncryptedBackup(masterCiphertext, getStoredSecretCount(settings));
+        } else if (typeof customCiphertext === 'string') {
+          backupData = await createCustomPasswordEncryptedBackup(customCiphertext, getStoredSecretCount(settings));
         } else {
           const secrets = await resolveAutoBackupSecrets(settings, sessionKey);
-          if (secrets.length === 0) {
-            return report(false, '当前没有可备份的解锁数据，请先解锁 OpenPass');
-          }
+          if (secrets.length === 0) return report(false, '当前没有可备份的解锁数据，请先解锁 OpenPass');
 
-          const backupPassword = await resolveStoredBackupPassword(
-            sessionKey,
-            encryptionSettings
-          );
-
+          const backupPassword = await resolveStoredBackupPassword(sessionKey, encryptionSettings);
           if (encryptionSettings.enableBackupEncryption && !backupPassword) {
             console.warn('[AutoBackup] 缺少备份密码，跳过');
             return report(false, '请先解锁 OpenPass 或检查备份加密设置');
           }
-
-          backupCount = secrets.length;
           backupData = await createBackupData(secrets, backupPassword);
         }
 
-       let directoryResult: BackupDirectoryWriteResult | undefined;
+        if (settings.enableLocalSnapshot !== false) {
+          try {
+            const previous = await chrome.storage.local.get<{
+              localBackupStatus?: { state?: string };
+              backupSnapshots?: Array<{ data: BackupData<StoredSecret>; timestamp: string }>;
+            }>(['localBackupStatus', 'backupSnapshots']);
+            const latest = previous.backupSnapshots?.[0];
+            const retrying = previous.localBackupStatus?.state === 'partial' || previous.localBackupStatus?.state === 'error';
+            if (retrying && latest?.data.encrypted && backupData.encrypted &&
+                latest.data.encryptedData === backupData.encryptedData && JSON.stringify(latest.data.sync) === JSON.stringify(backupData.sync)) {
+              snapshotAt = latest.timestamp;
+            } else {
+              snapshotAt = (await saveBackupSnapshot(backupData))[0]?.timestamp;
+            }
+            savedSnapshot = true;
+          } catch (error) {
+            snapshotError = error instanceof Error ? error.message : '保存快照失败';
+          }
+        }
 
-       if (settings.enableLocalSnapshot !== false) {
-         try {
-         const previous = await chrome.storage.local.get<{
-           localBackupStatus?: { state?: string };
-           backupSnapshots?: Array<{ data: BackupData<StoredSecret>; timestamp: string }>;
-         }>(['localBackupStatus', 'backupSnapshots']);
-         const latest = previous.backupSnapshots?.[0];
-         const retrying = previous.localBackupStatus?.state === 'partial' || previous.localBackupStatus?.state === 'error';
-         if (retrying && latest?.data.encrypted && backupData.encrypted &&
-             latest.data.encryptedData === backupData.encryptedData && JSON.stringify(latest.data.sync) === JSON.stringify(backupData.sync)) {
-           snapshotAt = latest.timestamp;
-         } else {
-           snapshotAt = (await saveBackupSnapshot(backupData))[0]?.timestamp;
-         }
-         savedSnapshot = true;
-         } catch (error) {
-           snapshotError = error instanceof Error ? error.message : '保存快照失败';
-         }
-       }
+        return {
+          settings, backupData,
+          reusedCiphertext: typeof masterCiphertext === 'string' || typeof customCiphertext === 'string'
+        };
+      });
+      if ('success' in prepared) return prepared;
+      const { settings, backupData, reusedCiphertext } = prepared;
+      let directoryResult: BackupDirectoryWriteResult | undefined;
 
-       if (settings.enableDirectoryBackup) {
-         const destination = getBackupFileSettings(settings);
-         directoryResult = destination.backupFileDestination === 'downloads'
-           ? await writeBackupToDownloads(backupData, destination.backupDownloadDirectory)
-           : await writeBackupToDirectory(backupData);
-       }
+      if (settings.enableDirectoryBackup) {
+        const destination = getBackupFileSettings(settings);
+        directoryResult = destination.backupFileDestination === 'downloads'
+          ? await writeBackupToDownloads(backupData, destination.backupDownloadDirectory)
+          : await writeBackupToDirectory(backupData);
+      }
 
-       const hasAnySuccess = savedSnapshot || (directoryResult?.success === true);
-       const errors = [
-         ...(snapshotError ? [`本地快照失败：${snapshotError}`] : []),
-         ...(settings.enableDirectoryBackup && directoryResult?.success !== true
-           ? [`文件备份失败：${directoryResult?.error || '未生成备份文件'}`] : [])
-       ];
-       if (errors.length) return report(false,
-         (savedSnapshot ? '本地快照已保存；' : directoryResult?.success ? '文件已保存；' : '') + errors.join('；'), directoryResult);
-       if (!hasAnySuccess) return report(false, '没有可用的备份目标', directoryResult);
+      const hasAnySuccess = savedSnapshot || (directoryResult?.success === true);
+      const errors = [
+        ...(snapshotError ? [`本地快照失败：${snapshotError}`] : []),
+        ...(settings.enableDirectoryBackup && directoryResult?.success !== true
+          ? [`文件备份失败：${directoryResult?.error || '未生成备份文件'}`] : [])
+      ];
+      if (errors.length) return report(false,
+        (savedSnapshot ? '本地快照已保存；' : directoryResult?.success ? '文件已保存；' : '') + errors.join('；'), directoryResult);
+      if (!hasAnySuccess) return report(false, '没有可用的备份目标', directoryResult);
 
-       const interval = getBackupInterval(settings.backupFrequency);
-       const now = new Date();
+      const interval = getBackupInterval(settings.backupFrequency);
+      const now = new Date();
 
-       await chrome.storage.local.set({
-         lastBackupTime: now.toISOString(),
-         nextBackupTime: new Date(now.getTime() + interval).toISOString()
-       });
+      await chrome.storage.local.set({
+        lastBackupTime: now.toISOString(),
+        nextBackupTime: new Date(now.getTime() + interval).toISOString()
+      });
 
-       const messages = [];
-       if (isMasterPasswordFastPath || isCustomPasswordFastPath) {
-         messages.push('[快速路径] 无需解锁');
-       }
-       if (savedSnapshot) {
-         messages.push(`已备份 ${backupCount} 个密钥到本地快照`);
-       }
-       if (directoryResult?.success) {
-         messages.push(`已写入 ${directoryResult.locationLabel ?? directoryResult.filename}`);
-       }
+      const messages = [];
+      if (reusedCiphertext) {
+        messages.push('[快速路径] 无需解锁');
+      }
+      if (savedSnapshot) {
+        messages.push(`已备份 ${backupData.count} 个密钥到本地快照`);
+      }
+      if (directoryResult?.success) {
+        messages.push(`已写入 ${directoryResult.locationLabel ?? directoryResult.filename}`);
+      }
 
       return report(true, messages.join('；') || '自动备份完成', directoryResult);
     } catch (error) {

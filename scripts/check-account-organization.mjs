@@ -88,6 +88,7 @@ try {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { control.copies++; } } });
     Object.defineProperty(window, 'chrome', { configurable: true, value: {
       runtime: { id: 'fixture-extension', getURL: path => location.origin + '/' + path,
+        openOptionsPage: async () => { control.opened.push(location.origin + '/options.html'); },
         getManifest: () => ({ version: '0.3.0' }), onMessage: { addListener() {}, removeListener() {} },
         sendMessage: async request => {
           if (request.action === 'migrateVaultForUnlock') {
@@ -108,6 +109,7 @@ try {
           if (request.action === 'getSecrets') return { locked: !session.sessionKey, otpAvailable: true,
             secrets: control.accounts.map(redact) };
           if (request.action === 'getPopupAccounts') {
+            if (location.search.includes('hold-accounts')) return new Promise(() => {});
             const locked = !session.sessionKey;
             const accounts = locked ? control.accounts.map(redact) : structuredClone(control.accounts);
             const codes = accounts.filter(account => request.url.includes(account.site) && account.site === 'github.com')
@@ -252,10 +254,21 @@ try {
   await page.waitForSelector('button[aria-label="取消收藏"]');
   assert.match(await page.$eval('main', el => el.textContent), /工作账户/);
   // Follow the popup manager entry, then submit the real password form with native Enter.
+  await page.goto(origin + '/popup.html?locked&hold-accounts');
+  await page.waitForSelector('[role="status"]');
+  await page.waitForSelector('button[title="更多操作"]');
   await page.click('button[title="更多操作"]');
+  const menu = await page.$eval('button[aria-label="打开管理页面"]', button => {
+    const text = document.createRange();
+    text.selectNodeContents(button.querySelector('span'));
+    return { lines: new Set([...text.getClientRects()].map(box => box.top)).size,
+      insideWindow: button.getBoundingClientRect().right <= innerWidth };
+  });
+  assert.deepEqual(menu, { lines: 1, insideWindow: true });
   await page.click('button[aria-label="打开管理页面"]');
+  await page.waitForFunction(() => window.openpassFixture.opened.length > 0);
   const managerUrl = await page.evaluate(() => window.openpassFixture.opened.at(-1));
-  assert.equal(managerUrl, origin + '/options.html');
+  assert.equal(managerUrl, origin + '/auth.html?redirect=options.html');
   await page.goto(managerUrl);
   await page.waitForSelector('#password');
   assert.match(page.url(), /auth\.html\?redirect=options\.html/);
@@ -269,6 +282,12 @@ try {
   await page.waitForSelector('tbody button[aria-pressed]');
   assert.equal(new URL(page.url()).pathname, '/options.html');
   await assertRows(['旧账户', '工作账户', '个人账户']);
+  await page.goto(origin + '/popup.html');
+  await page.waitForSelector('button[aria-label="点选二维码"]:enabled');
+  await page.click('button[title="更多操作"]');
+  await page.click('button[aria-label="打开管理页面"]');
+  await page.waitForFunction(() => window.openpassFixture.opened.length > 0);
+  assert.equal(await page.evaluate(() => window.openpassFixture.opened.at(-1)), origin + '/options.html');
   // Extension-details/direct entry with an existing session must work as well.
   await page.goto(origin + '/options.html');
   await page.waitForSelector('tbody button[aria-pressed]');

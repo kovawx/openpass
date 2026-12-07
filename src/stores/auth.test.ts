@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
-import { getValidSessionKey, publishVaultSession } from '@/utils/session';
+import { getValidSessionKey, publishVaultSession, UNLOCK_TIMEOUT } from '@/utils/session';
 import { useAuthStore } from './auth';
 
 const local = new Map<string, unknown>();
@@ -47,5 +47,21 @@ describe('management unlock publication', () => {
     await expect(useAuthStore().login('correct-password')).rejects.toThrow('密钥库无法解密');
     expect(useAuthStore().getRemainingAttempts()).toBe(4);
     expect(session.has('sessionKey')).toBe(false);
+  });
+
+  it('lets users retry a stalled unlock without counting it as a wrong password', async () => {
+    vi.useFakeTimers();
+    try {
+      sendMessage.mockImplementationOnce(() => new Promise(() => {}));
+      const store = useAuthStore();
+      const expired = expect(store.login('correct-password')).rejects.toThrow('解锁超时');
+      await vi.advanceTimersByTimeAsync(UNLOCK_TIMEOUT);
+      await expired;
+      expect(store.getRemainingAttempts()).toBe(5);
+      expect(store.isAuthenticated).toBe(false);
+      expect(await store.login('correct-password')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

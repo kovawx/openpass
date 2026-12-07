@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import { getValidSession, clearSessionStorage, SESSION_TIMEOUT } from '@/utils/session';
+import { getValidSession, clearSessionStorage, SESSION_TIMEOUT, UNLOCK_TIMEOUT, UNLOCK_TIMEOUT_MESSAGE } from '@/utils/session';
 
 export interface SessionData {
   sessionKey: string | null;
@@ -125,11 +125,20 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function unlockSession(password: string, action = 'migrateVaultForUnlock') {
-    const migration = await chrome.runtime.sendMessage({ action, password });
-    if (migration?.incorrectPassword) return false;
-    if (migration?.error || !migration?.success) throw new Error(migration?.error || '解锁迁移失败');
-    if (!await checkSession() || sessionKey.value !== password) throw new Error('会话已变更，请重新解锁');
-    return true;
+    const deadline = Date.now() + UNLOCK_TIMEOUT;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(UNLOCK_TIMEOUT_MESSAGE)), UNLOCK_TIMEOUT);
+      });
+      const migration = await Promise.race([chrome.runtime.sendMessage({ action, password, deadline }), timeout]);
+      if (migration?.incorrectPassword) return false;
+      if (migration?.error || !migration?.success) throw new Error(migration?.error || '解锁迁移失败');
+      if (!await checkSession() || sessionKey.value !== password) throw new Error('会话已变更，请重新解锁');
+      return true;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function clearSession() {

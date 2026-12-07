@@ -1,6 +1,7 @@
 import { isOtpInput, isOtpSplitGroup, type OtpInputSignals } from './otpInput';
 
 const MAX_CONTEXT_DEPTH = 4;
+export const MFA_METHOD_SELECTOR = 'select[name="mfa_type"]';
 
 function referencedText(input: Element, attribute: string): string {
   return (input.getAttribute(attribute) || '')
@@ -21,6 +22,8 @@ function editableInputs(container: Element): HTMLInputElement[] {
   );
 }
 
+type ReadEditableInputs = typeof editableInputs;
+
 function sharesField(inputs: HTMLInputElement[], input: HTMLInputElement): boolean {
   if (inputs.length === 1) return inputs[0] === input;
   return (
@@ -31,12 +34,12 @@ function sharesField(inputs: HTMLInputElement[], input: HTMLInputElement): boole
 }
 
 /** 最邻近的字段说明；遇到其他普通输入框或整张表单就停止向上扩散。 */
-function fieldContext(input: HTMLInputElement): Element | null {
+function fieldContext(input: HTMLInputElement, readInputs: ReadEditableInputs): Element | null {
   let container = input.parentElement;
   for (let depth = 0; container && depth < MAX_CONTEXT_DEPTH; depth += 1) {
     if (
       container.matches('form, fieldset, body, html') ||
-      !sharesField(editableInputs(container), input)
+      !sharesField(readInputs(container), input)
     )
       break;
     if (container.textContent?.trim() || container.querySelector('img, canvas')) return container;
@@ -46,13 +49,13 @@ function fieldContext(input: HTMLInputElement): Element | null {
 }
 
 /** 分组采用关联说明、legend，以及只有一个代码字段的表单标题。 */
-function groupInstructions(input: HTMLInputElement): string {
+function groupInstructions(input: HTMLInputElement, readInputs: ReadEditableInputs): string {
   const group = input.closest('fieldset, [role="group"], form');
   if (!group) return '';
   const legend = group.matches('fieldset')
     ? Array.from(group.children).find((child) => child.tagName === 'LEGEND')?.textContent || ''
     : '';
-  const members = editableInputs(group);
+  const members = readInputs(group);
   const heading =
     group.matches('form') && sharesField(members, input)
       ? group.querySelector('h1, h2, h3, [role="heading"]')?.textContent || ''
@@ -76,11 +79,11 @@ function hasVisibleMedia(container: Element): boolean {
   });
 }
 
-function hasFieldImage(input: HTMLInputElement): boolean {
+function hasFieldImage(input: HTMLInputElement, readInputs: ReadEditableInputs): boolean {
   let container = input.parentElement;
   let branch: Element = input;
   for (let depth = 0; container && depth < MAX_CONTEXT_DEPTH; depth += 1) {
-    if (container.matches('body, html') || !sharesField(editableInputs(container), input)) break;
+    if (container.matches('body, html') || !sharesField(readInputs(container), input)) break;
     if (container.matches('form')) {
       // 表单前置图片通常属于页头；字段内图片和字段后紧邻的挑战图才关联。
       const sibling = branch.nextElementSibling;
@@ -93,11 +96,11 @@ function hasFieldImage(input: HTMLInputElement): boolean {
   return false;
 }
 
-function isCodeStep(input: HTMLInputElement): boolean {
+function isCodeStep(input: HTMLInputElement, readInputs: ReadEditableInputs): boolean {
   const group = input.form || input.closest('fieldset, [role="group"], [role="form"]');
   if (group) {
     return (
-      sharesField(editableInputs(group), input) &&
+      sharesField(readInputs(group), input) &&
       Boolean(
         group.querySelector('button:not([type="button"]):not([type="reset"]), input[type="submit"]')
       )
@@ -105,15 +108,26 @@ function isCodeStep(input: HTMLInputElement): boolean {
   }
   let container = input.parentElement;
   for (let depth = 0; container && depth < MAX_CONTEXT_DEPTH; depth += 1) {
-    if (container.matches('body, html') || !sharesField(editableInputs(container), input)) break;
+    if (container.matches('body, html') || !sharesField(readInputs(container), input)) break;
     if (container.querySelector('button[type="submit"], input[type="submit"]')) return true;
     container = container.parentElement;
   }
   return false;
 }
 
-export function collectOtpInputSignals(input: HTMLInputElement): OtpInputSignals {
-  const context = fieldContext(input);
+function selectedMfaMethod(input: HTMLInputElement): OtpInputSignals['mfaMethod'] {
+  const panel = input.closest('[id^="mfa-"]');
+  const form = input.form;
+  if (!panel || !form?.contains(panel) || input.matches(':disabled')) return;
+  const method = form.querySelector<HTMLSelectElement>(MFA_METHOD_SELECTOR)?.value;
+  // The selected option only describes inputs in its own method panel.
+  if (!method || panel.id !== `mfa-${method}`) return;
+  if (method === 'otp') return 'authenticator';
+  if (method === 'sms' || method === 'email') return method;
+}
+
+export function collectOtpInputSignals(input: HTMLInputElement, readInputs = editableInputs): OtpInputSignals {
+  const context = fieldContext(input, readInputs);
   return {
     type: input.type,
     name: input.name,
@@ -131,9 +145,10 @@ export function collectOtpInputSignals(input: HTMLInputElement): OtpInputSignals
     inputMode: input.getAttribute('inputmode') || '',
     maxLength: maxLength(input),
     pattern: input.pattern,
-    isCodeStep: isCodeStep(input),
-    contextText: [context?.textContent || '', groupInstructions(input)].join(' '),
-    hasAdjacentImage: hasFieldImage(input)
+    isCodeStep: isCodeStep(input, readInputs),
+    contextText: [context?.textContent || '', groupInstructions(input, readInputs)].join(' '),
+    mfaMethod: selectedMfaMethod(input),
+    hasAdjacentImage: hasFieldImage(input, readInputs)
   };
 }
 
@@ -143,11 +158,11 @@ export interface DetectedOtpGroup {
   isMulti: boolean;
 }
 
-function splitGroup(input: HTMLInputElement): HTMLInputElement[] | null {
+function splitGroup(input: HTMLInputElement, readInputs: ReadEditableInputs): HTMLInputElement[] | null {
   let container = input.parentElement;
   for (let depth = 0; container && depth < MAX_CONTEXT_DEPTH; depth += 1) {
     if (container.matches('body, html')) break;
-    const inputs = editableInputs(container);
+    const inputs = readInputs(container);
     if (inputs.length > 8 || inputs.some((item) => maxLength(item) < 1 || maxLength(item) > 2))
       break;
     if ([6, 8].includes(inputs.length)) return inputs;
@@ -158,22 +173,31 @@ function splitGroup(input: HTMLInputElement): HTMLInputElement[] | null {
 
 /** 先按实际字段容器收集分位框，再分类；不把筛选后碰巧相邻的框拼在一起。 */
 export function detectOtpInputGroups(inputs: HTMLInputElement[]): DetectedOtpGroup[] {
+  const inputsByContainer = new Map<Element, HTMLInputElement[]>();
+  function readInputs(container: Element) {
+    const cached = inputsByContainer.get(container);
+    if (cached) return cached;
+    const found = editableInputs(container);
+    inputsByContainer.set(container, found);
+    return found;
+  }
+
   const eligible = new Set(inputs);
   const visited = new Set<HTMLInputElement>();
   const groups: DetectedOtpGroup[] = [];
   for (const input of inputs) {
     if (visited.has(input)) continue;
     if (maxLength(input) >= 1 && maxLength(input) <= 2) {
-      const members = splitGroup(input);
+      const members = splitGroup(input, readInputs);
       if (
         !members ||
         !members.every((member) => eligible.has(member)) ||
-        !isOtpSplitGroup(members.map(collectOtpInputSignals))
+        !isOtpSplitGroup(members.map(member => collectOtpInputSignals(member, readInputs)))
       )
         continue;
       members.forEach((member) => visited.add(member));
       groups.push({ inputs: members, anchor: members[0], isMulti: true });
-    } else if (isOtpInput(collectOtpInputSignals(input))) {
+    } else if (isOtpInput(collectOtpInputSignals(input, readInputs))) {
       groups.push({ inputs: [input], anchor: input, isMulti: false });
     }
   }

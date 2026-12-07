@@ -5,6 +5,7 @@ import type { VaultSecret } from './vault';
 import { mergeSyncState } from './syncMerge';
 import { removeAccountGroup } from './accountOrganization';
 import { migrationLink, migrationParts } from './fixtures/otpMigration';
+import { UNLOCK_TIMEOUT } from './session';
 
 const transport = vi.hoisted(() => ({ download: vi.fn(), upload: vi.fn(), retention: vi.fn(), versions: vi.fn(), deleteVersions: vi.fn() }));
 vi.mock('./s3CloudBackup', () => ({
@@ -184,6 +185,83 @@ describe('background authorization and writes', () => {
     expect(local.get('localBackupStatus')).toMatchObject({ state: 'success', needAuth: false, nextRetryAt: null });
     expect(local.get('lastBackupTime')).toBeTruthy();
   });
+  it('saves an account while the file backup waits for the browser download', async () => {
+    local.set('enableAutoBackup', true); local.set('enableDirectoryBackup', true);
+    local.set('backupFileDestination', 'downloads');
+    downloadSearch.mockResolvedValue([{ id: 41, state: 'in_progress' }]);
+    const backup = message({ action: 'testAutoBackup' });
+    await vi.waitFor(() => expect(downloadSearch).toHaveBeenCalled());
+    const previous = await readVault();
+    const saved = vi.fn();
+    const editing = message({ action: 'saveVault', expectedSecrets: JSON.stringify(previous),
+      secrets: [{ ...previous[0], name: 'Edited during download' }], triggerSnapshot: true }).then(saved);
+    try {
+      await vi.waitFor(() => expect(saved).toHaveBeenCalledWith(expect.objectContaining({ success: true })), { timeout: 3000 });
+      expect((await readVault())[0].name).toBe('Edited during download');
+      expect(local.get('lastBackupTime')).toBeUndefined();
+    } finally {
+      for (const listener of downloadListeners) listener({ id: 41, state: { current: 'complete' } });
+      await Promise.all([editing, backup]);
+    }
+    expect(await backup).toMatchObject({ success: true });
+    expect((await readVault())[0].name).toBe('Edited during download');
+  });
+  it.each(['legacy', 'v2 repair', 'v2'])('unlocks a %s vault while automatic file backup waits', async format => {
+    const unlock = { action: 'migrateVaultForUnlock', password: 'password' };
+    if (format !== 'legacy') {
+      expect(await message(unlock)).toMatchObject({ success: true });
+      if (format === 'v2 repair') local.delete('deviceOtpRevision');
+    }
+    local.set('enableAutoBackup', true); local.set('enableDirectoryBackup', true);
+    local.set('backupFileDestination', 'downloads');
+    local.set('enableBackupEncryption', true);
+    session.clear(); local.delete('sessionExpiresAt');
+    downloadSearch.mockResolvedValue([{ id: 41, state: 'in_progress' }]);
+    const running = message({ action: 'testAutoBackup' });
+    await vi.waitFor(() => expect(downloadSearch).toHaveBeenCalled());
+    const reopened = vi.fn();
+    const unlockResult = message(unlock).then(reopened);
+    try {
+      await vi.waitFor(() => expect(reopened).toHaveBeenCalledWith({ success: true }), { timeout: 4000 });
+      expect((await readVault())[0]).toMatchObject(secret);
+      expect(CryptoUtils.isVaultCiphertext(String(local.get('encryptedSecrets')))).toBe(true);
+      expect(local.get('deviceOtpRevision')).toBe(local.get('encryptedSecrets'));
+      expect(local.get('lastBackupTime')).toBeUndefined();
+    } finally {
+      for (const listener of downloadListeners) listener({ id: 41, state: { current: 'complete' } });
+      await unlockResult;
+      expect(await running).toMatchObject({ success: true });
+    }
+  });
+  it('discards an expired legacy unlock before its queued migration starts', async () => {
+    session.clear(); local.delete('sessionExpiresAt');
+    const ciphertext = local.get('encryptedSecrets');
+    const time = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(time);
+    let resume!: () => void;
+    const stopped = new Promise<void>(resolve => { resume = resolve; });
+    const localStorage = chrome.storage.local as unknown as ReturnType<typeof area>;
+    const get = localStorage.get;
+    const localGet = vi.spyOn(localStorage, 'get').mockImplementation(async keys => {
+      if (keys.includes('pendingSecret')) await stopped;
+      return get(keys);
+    });
+    const first = message({ action: 'migrateVaultForUnlock', password: 'wrong' });
+    const unlock = message({ action: 'migrateVaultForUnlock', password: 'password', deadline: time + UNLOCK_TIMEOUT });
+    try {
+      await vi.waitFor(() => expect(localGet).toHaveBeenCalledWith(expect.arrayContaining(['encryptedSecrets', 'pendingSecret'])));
+      clock.mockReturnValue(time + UNLOCK_TIMEOUT);
+      resume();
+      expect(await first).toMatchObject({ incorrectPassword: true });
+      expect(await unlock).toMatchObject({ error: expect.stringContaining('解锁超时') });
+    } finally {
+      resume();
+      clock.mockRestore();
+      localGet.mockRestore();
+    }
+    expect(session.has('sessionKey')).toBe(false);
+    expect(local.get('encryptedSecrets')).toBe(ciphertext);
+  });
   it('keeps the last full success and historical snapshots on failure, backs off and suppresses repeated alerts', async () => {
     local.set('enableAutoBackup', true); local.set('enableDirectoryBackup', true);
     local.set('backupFileDestination', 'downloads');
@@ -323,6 +401,31 @@ describe('background authorization and writes', () => {
     expect((await message({ action: 'generateCode', id: 'one' }, { ...page, url: 'https://other.org/' })).error).toContain('不匹配');
     expect((await message({ action: 'saveVault', secrets: [] }, page)).error).toContain('扩展页面');
   });
+  it('skips vault decryption for an unrelated page with an indexed site list', async () => {
+    await writeVault([secret], 'password');
+    session.clear(); local.delete('sessionExpiresAt');
+    const derive = vi.spyOn(globalThis.crypto.subtle, 'deriveKey');
+    try {
+      expect(await message({ action: 'getSecrets' }, { ...page, url: 'https://other.org/' })).toEqual({ secrets: [], locked: true });
+      expect(derive).not.toHaveBeenCalled();
+      expect((await message({ action: 'getSecrets' }, page)).secrets).toMatchObject([{ id: 'one' }]);
+      expect(derive).toHaveBeenCalledTimes(1);
+    } finally { derive.mockRestore(); }
+  });
+  it('batches page previews for allowed accounts without advancing HOTP counters', async () => {
+    await writeVault([secret, { ...secret, id: 'same-domain', site: 'auth.example.com' },
+      { ...secret, id: 'another-domain', site: 'other.org' }], 'password');
+    session.clear(); local.delete('sessionExpiresAt');
+    const derive = vi.spyOn(globalThis.crypto.subtle, 'deriveKey');
+    try {
+      const request = { action: 'previewPageCodes', ids: ['one', 'same-domain', 'another-domain'] };
+      expect(await message(request, page)).toEqual({
+        codes: ['one', 'same-domain'].map(id => ({ id, code: expect.stringMatching(/^\d{6}$/), expiresAt: null }))
+      });
+      expect(derive).toHaveBeenCalledTimes(1);
+      expect((await message({ action: 'getSecrets' }, page)).secrets?.every(account => account.counter === 0)).toBe(true);
+    } finally { derive.mockRestore(); }
+  });
   it('rejects locked preview and fill, including an expired session', async () => {
     local.set('deviceOtpEnabled', false);
     local.set('sessionExpiresAt', Date.now() - 1);
@@ -455,6 +558,104 @@ describe('background authorization and writes', () => {
 });
 describe('conditional cloud synchronization', () => {
   beforeEach(() => { local.set('cloudBackupSettings', { enabled: true }); });
+  it('saves during a cloud pull and uses the edit when preparing the merge', async () => {
+    let finish!: (value: unknown) => void;
+    transport.download.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    transport.upload.mockResolvedValue({ etag: 'new-etag', snapshotKey: 'new-key' });
+    const syncing = message({ action: 'syncLatestCloudBackup' });
+    await vi.waitFor(() => expect(transport.download).toHaveBeenCalledOnce());
+    const records = await readVault();
+    const saved = vi.fn();
+    const editing = message({ action: 'saveVault', expectedSecrets: JSON.stringify(records),
+      secrets: [{ ...records[0], name: 'Edited during pull' }], triggerSnapshot: true }).then(saved);
+    try {
+      await vi.waitFor(() => expect(saved).toHaveBeenCalledWith(expect.objectContaining({ success: true })), { timeout: 3000 });
+      expect(transport.upload).not.toHaveBeenCalled();
+    } finally {
+      finish({ etag: 'remote-etag', backupData: backup([{ ...secret, id: 'remote', site: 'remote.example' }]) });
+      await Promise.all([editing, syncing]);
+    }
+    expect(await syncing).toMatchObject({ success: true });
+    expect(await readVault()).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'one', name: 'Edited during pull' }), expect.objectContaining({ id: 'remote' })]));
+  });
+  it('saves and deletes during cloud upload without applying the older merged data locally', async () => {
+    transport.download.mockResolvedValue({ etag: 'remote-etag', backupData: backup([{ ...secret, id: 'remote', site: 'remote.example' }]) });
+    let finish!: (value: unknown) => void;
+    transport.upload.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const syncing = message({ action: 'syncLatestCloudBackup' });
+    await vi.waitFor(() => expect(transport.upload).toHaveBeenCalledOnce(), { timeout: 4000 });
+    const records = await readVault();
+    const saved = vi.fn();
+    const editing = message({ action: 'saveVault', expectedSecrets: JSON.stringify(records),
+      secrets: [{ ...secret, id: 'added', site: 'added.example' }], triggerSnapshot: true }).then(saved);
+    try {
+      await vi.waitFor(() => expect(saved).toHaveBeenCalledWith(expect.objectContaining({ success: true })), { timeout: 3000 });
+      expect((await readVault()).map(entry => entry.id)).toEqual(['added']);
+    } finally {
+      finish({ etag: 'uploaded-etag', snapshotKey: 'new-key' });
+      await Promise.all([editing, syncing]);
+    }
+    expect(await syncing).toMatchObject({ error: expect.stringContaining('本地数据已更新') });
+    expect((await readVault()).map(entry => entry.id)).toEqual(['added']);
+    expect(local.get('secretTombstones')).toMatchObject([{ id: 'one' }]);
+    expect(local.has('cloudBackupLastPulledETag')).toBe(false);
+    expect(local.get('cloudBackupStatus')).toMatchObject({ state: 'pending' });
+    expect(chrome.alarms.create).toHaveBeenCalledWith('openpass-cloud-backup-retry', { delayInMinutes: 5 });
+
+    const previousUpload = transport.upload.mock.calls[0][0];
+    transport.download.mockResolvedValue({ etag: 'uploaded-etag', backupData: previousUpload });
+    transport.upload.mockResolvedValue({ etag: 'retry-etag', snapshotKey: 'retry-key' });
+    expect(await message({ action: 'syncLatestCloudBackup' })).toMatchObject({ success: true });
+    expect((await readVault()).map(entry => entry.id).sort()).toEqual(['added', 'remote']);
+    expect(local.get('cloudBackupLastPulledETag')).toBe('retry-etag');
+  });
+  it.each(['legacy', 'v2'])('unlocks a %s vault while a cloud pull is pending', async format => {
+    const unlock = { action: 'migrateVaultForUnlock', password: 'password' };
+    if (format === 'v2') expect(await message(unlock)).toMatchObject({ success: true });
+    let finishDownload!: (value: unknown) => void;
+    transport.download.mockImplementation(() => new Promise(resolve => { finishDownload = resolve; }));
+    transport.upload.mockResolvedValue({ etag: 'merged-etag', snapshotKey: 'next-key' });
+    const syncing = message({ action: 'syncLatestCloudBackup' });
+    await vi.waitFor(() => expect(transport.download).toHaveBeenCalledOnce());
+    session.clear(); local.delete('sessionExpiresAt');
+    const incorrect = vi.fn();
+    const reopened = vi.fn();
+    const rejected = message({ ...unlock, password: 'wrong' }).then(incorrect);
+    const accepted = message(unlock).then(reopened);
+    try {
+      await vi.waitFor(() => expect(incorrect).toHaveBeenCalledWith(expect.objectContaining({ incorrectPassword: true })), { timeout: 4000 });
+      await vi.waitFor(() => expect(reopened).toHaveBeenCalledWith({ success: true }), { timeout: 4000 });
+      expect((await readVault())[0]).toMatchObject(secret);
+      expect(CryptoUtils.isVaultCiphertext(String(local.get('encryptedSecrets')))).toBe(true);
+      expect(transport.upload).not.toHaveBeenCalled();
+    } finally {
+      finishDownload({ etag: 'remote-etag', backupData: backup([secret]) });
+      await Promise.all([rejected, accepted, syncing]);
+    }
+    expect(await syncing).toMatchObject({ success: true });
+  });
+  it('unlocks a legacy vault during cloud upload and rejects its stale local commit', async () => {
+    local.set('encryptedCloudBackupSecrets', await CryptoUtils.encrypt('{}', 'password'));
+    const remote = { ...secret, id: 'remote', site: 'remote.example' };
+    transport.download.mockResolvedValue({ etag: 'remote-etag', backupData: backup([remote]) });
+    let finishUpload!: (value: unknown) => void;
+    transport.upload.mockImplementation(() => new Promise(resolve => { finishUpload = resolve; }));
+    const syncing = message({ action: 'syncLatestCloudBackup' });
+    await vi.waitFor(() => expect(transport.upload).toHaveBeenCalledOnce(), { timeout: 4000 });
+    session.clear(); local.delete('sessionExpiresAt');
+    const response = vi.fn();
+    const unlocking = message({ action: 'migrateVaultForUnlock', password: 'password' }).then(response);
+    try {
+      await vi.waitFor(() => expect(response).toHaveBeenCalledWith({ success: true }), { timeout: 4000 });
+      expect(await readVault()).toMatchObject([secret]);
+    } finally {
+      finishUpload({ etag: 'merged-etag', snapshotKey: 'next-key' });
+      await unlocking;
+      expect(await syncing).toMatchObject({ error: expect.stringContaining('云端配置已变更') });
+    }
+    expect((await readVault()).map(entry => entry.id)).toEqual(['one']);
+    expect(local.has('cloudBackupLastPulledETag')).toBe(false);
+  });
   it('pulls and uploads organization with ordinary cloud sync without changing format', async () => {
     const organized = { ...secret, group: '个人', favorite: true, updatedAt: '2030-01-01T00:00:00Z' };
     transport.download.mockResolvedValue({ etag: 'organization-etag', backupData: backup([organized]) });

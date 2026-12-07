@@ -48,7 +48,7 @@ interface PopupAccountsResult {
   codes?: PreviewCode[];
 }
 
-type TimerHandle = ReturnType<typeof setInterval>;
+type TimerHandle = ReturnType<typeof setTimeout>;
 type Page = 'home' | 'create' | 'edit';
 
 interface FormPayload extends OtpSettings {
@@ -98,6 +98,7 @@ const repairError = ref('');
 const version = ref('');
 const isSetupComplete = ref(false);
 const initializing = ref(true);
+const showUnlockForm = computed(() => locked.value || pendingCreate.value !== null || unlockImport.value);
 let reloadRevision = 0;
 
 // 验证码计时（统一在 App 维护，供 HomePage 渲染）
@@ -109,12 +110,14 @@ let visibleAccounts: OtpAccount[] = [];
 onMounted(async () => {
   version.value = chrome.runtime.getManifest().version;
   document.addEventListener('paste', handlePopupPaste);
+  document.addEventListener('visibilitychange', refreshCodes);
   const activeUrl = chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
     currentUrl.value = tab?.url || '';
   }, () => { currentUrl.value = ''; });
   try {
-    const [setup] = await Promise.all([chrome.storage.local.get(['isSetupComplete']), activeUrl]);
+    const setup = await chrome.storage.local.get(['isSetupComplete']);
     isSetupComplete.value = setup.isSetupComplete === true;
+    await activeUrl;
     chrome.storage.onChanged.addListener(storageChangeListener);
     await reloadVault();
   } finally {
@@ -127,6 +130,7 @@ onUnmounted(() => {
   reloadRevision++;
   clearAllTimers();
   document.removeEventListener('paste', handlePopupPaste);
+  document.removeEventListener('visibilitychange', refreshCodes);
   chrome.storage.onChanged.removeListener(storageChangeListener);
 });
 
@@ -252,6 +256,10 @@ function getDefaultSite() {
 }
 
 async function refreshCodes() {
+  clearTimeout(codeTimer);
+  codeTimer = undefined;
+  if (document.hidden || currentPage.value !== 'home' || !visibleAccounts.length) return;
+
   const ids: string[] = [];
   const now = Date.now();
   for (const account of visibleAccounts) {
@@ -266,18 +274,23 @@ async function refreshCodes() {
     }
     ids.push(account.id);
   }
-  if (!ids.length || codeRequestInFlight) return;
-
-  const revision = codeRevision;
-  codeRequestInFlight = true;
-  try {
-    const result = await chrome.runtime.sendMessage({ action: 'previewAccountCodes', ids });
-    if (revision !== codeRevision || !Array.isArray(result?.codes)) return;
-    applyPreviewCodes(result.codes);
-  } catch { /* The next tick retries previews without blocking navigation. */ }
-  finally {
-    codeRequestInFlight = false;
-    if (revision !== codeRevision && codeTimer !== undefined) void refreshCodes();
+  if (ids.length && !codeRequestInFlight) {
+    const revision = codeRevision;
+    codeRequestInFlight = true;
+    try {
+      const result = await chrome.runtime.sendMessage({ action: 'previewAccountCodes', ids });
+      if (revision === codeRevision && Array.isArray(result?.codes)) applyPreviewCodes(result.codes);
+    } catch { /* The next tick retries previews without blocking navigation. */ }
+    finally { codeRequestInFlight = false; }
+    if (revision !== codeRevision) {
+      void refreshCodes();
+      return;
+    }
+  }
+  if (!document.hidden && currentPage.value === 'home' &&
+      visibleAccounts.some(account => codeData.value.get(account.id)?.expiresAt !== null)) {
+    clearTimeout(codeTimer);
+    codeTimer = setTimeout(refreshCodes, 1000);
   }
 }
 
@@ -290,7 +303,7 @@ function applyPreviewCodes(codes: PreviewCode[]) {
 
 function clearAllTimers() {
   codeRevision++;
-  clearInterval(codeTimer);
+  clearTimeout(codeTimer);
   codeTimer = undefined;
   visibleAccounts = [];
   codeData.value.clear();
@@ -299,12 +312,10 @@ function clearAllTimers() {
 function updateVisibleAccounts(next: OtpAccount[]) {
   visibleAccounts = next;
   codeRevision++;
-  clearInterval(codeTimer);
+  clearTimeout(codeTimer);
   codeTimer = undefined;
   const visibleIds = new Set(next.map(account => account.id));
   for (const id of codeData.value.keys()) if (!visibleIds.has(id)) codeData.value.delete(id);
-  if (currentPage.value !== 'home' || !next.length) return;
-  codeTimer = setInterval(refreshCodes, 1000);
   void refreshCodes();
 }
 
@@ -590,27 +601,43 @@ function openManagerForRepair() {
   openOptionsPage();
 }
 
-function openOptionsPage() {
-  chrome.tabs.create({ url: chrome.runtime.getURL('options.html') });
-  window.close();
-}
-
-function openSetupPage() {
-  chrome.tabs.create({ url: chrome.runtime.getURL('options.html') });
-  window.close();
+let openingOptions = false;
+async function openOptionsPage() {
+  if (openingOptions) return;
+  openingOptions = true;
+  try {
+    if (isSetupComplete.value && !await getValidSessionKey()) {
+      await chrome.tabs.create({ url: chrome.runtime.getURL('auth.html?redirect=options.html') });
+    } else {
+      await chrome.runtime.openOptionsPage();
+    }
+    window.close();
+  } catch (error) {
+    showToast((error as Error).message || '无法打开管理页面', 'error');
+  } finally {
+    openingOptions = false;
+  }
 }
 </script>
 
 <template>
   <div class="flex flex-col h-full min-h-0 bg-gray-50 text-gray-900">
-    <!-- 未设置引导 -->
+    <PopupHeader
+      v-if="isSetupComplete && (initializing || !showUnlockForm)"
+      :loading-accounts="initializing"
+      @add="openCreatePage"
+      @scan="scanCurrentPage"
+      @about="showAboutModal = true"
+      @manage="openOptionsPage"
+    />
+
     <div v-if="initializing && currentPage === 'home' && importLinks === null" class="px-4 py-3">
-      <h1 class="text-base font-semibold text-gray-900">OpenPass</h1>
+      <h1 v-if="!isSetupComplete" class="text-base font-semibold text-gray-900">OpenPass</h1>
       <p class="mt-5 px-1 text-sm text-gray-500" role="status">正在读取账户…</p>
     </div>
-    <PopupSetupPrompt v-else-if="!isSetupComplete" @setup="openSetupPage" />
+    <PopupSetupPrompt v-else-if="!isSetupComplete" @setup="openOptionsPage" />
 
-    <form v-else-if="locked || pendingCreate || unlockImport" class="flex flex-col gap-4 p-6" @submit.prevent="unlock">
+    <form v-else-if="showUnlockForm" class="flex flex-col gap-4 p-6" @submit.prevent="unlock">
       <h2 class="text-lg font-semibold">解锁 OpenPass</h2>
       <p v-if="unlockImport" class="text-sm text-gray-500">解锁后会在当前窗口导入这批账户。</p>
       <p v-if="dailyUnlockMessage" class="text-sm text-gray-500">{{ dailyUnlockMessage }}。当前网页和新增账户会保留，解锁后自动继续保存。</p>
@@ -623,13 +650,6 @@ function openSetupPage() {
       <button v-else type="button" class="btn-secondary" @click="openOptionsPage">打开管理页面</button>
     </form>
     <template v-else>
-      <PopupHeader
-        @add="openCreatePage"
-        @scan="scanCurrentPage"
-        @about="showAboutModal = true"
-        @manage="openOptionsPage"
-      />
-
       <main class="flex-1 min-h-0 p-3" :class="currentPage === 'home' ? 'overflow-y-auto' : 'overflow-hidden'">
         <PopupHomePage
           v-if="currentPage === 'home'"

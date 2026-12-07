@@ -187,8 +187,10 @@ export async function uploadBackupToS3<T extends BackupSecretLike>(
   backupData: BackupData<T>,
   masterPassword: string,
   expectedLatestETag?: string | null,
-  allowDisabled = false
+  allowDisabled = false,
+  validateContext?: () => Promise<void>
 ) {
+  await validateContext?.();
   const { settings, secrets, client } = await resolveRuntime(masterPassword, allowDisabled);
   const snapshotId = globalThis.crypto.randomUUID();
   const keys = getCloudBackupObjectKeys(settings, snapshotId);
@@ -228,6 +230,7 @@ export async function uploadBackupToS3<T extends BackupSecretLike>(
 
     let latestResult;
     try {
+      await validateContext?.();
       latestResult = oss
         ? { ETag: await appendOssIndex(settings, secrets, keys.snapshot, parseOssCursor(currentETag ?? null)) }
         : await client.send(new PutObjectCommand({

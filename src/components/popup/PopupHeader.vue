@@ -9,6 +9,7 @@ interface Emits {
 }
 
 const emit = defineEmits<Emits>();
+defineProps<{ loadingAccounts?: boolean }>();
 
 const showMenu = ref(false);
 
@@ -31,9 +32,10 @@ onUnmounted(() => document.removeEventListener('click', handleGlobalClick));
       <!-- 点选二维码 -->
       <button
         type="button"
-        class="flex items-center justify-center gap-1 px-2 h-9 rounded-lg text-gray-500 hover:bg-gray-100 hover:text-primary-600 transition-colors"
+        class="flex items-center justify-center gap-1 px-2 h-9 rounded-lg text-gray-500 hover:bg-gray-100 hover:text-primary-600 transition-colors disabled:opacity-50"
         title="点选网页二维码"
         aria-label="点选二维码"
+        :disabled="loadingAccounts"
         @click="emit('scan')"
       >
         <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -52,9 +54,10 @@ onUnmounted(() => document.removeEventListener('click', handleGlobalClick));
       <!-- 添加 -->
       <button
         type="button"
-        class="flex items-center justify-center gap-1 px-2 h-9 rounded-lg text-primary-600 hover:bg-primary-50 transition-colors"
+        class="flex items-center justify-center gap-1 px-2 h-9 rounded-lg text-primary-600 hover:bg-primary-50 transition-colors disabled:opacity-50"
         title="添加密钥"
         aria-label="新增账户"
+        :disabled="loadingAccounts"
         @click="emit('add')"
       >
         <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -85,14 +88,14 @@ onUnmounted(() => document.removeEventListener('click', handleGlobalClick));
 
         <div
           v-show="showMenu"
-          class="absolute right-0 top-full mt-1 min-w-[160px] py-1.5 bg-white border border-gray-100 rounded-lg shadow-lg z-[100]"
+          class="absolute right-0 top-full mt-1 w-40 p-1 bg-white border border-gray-100 rounded-lg shadow-lg z-[100]"
         >
           <button
             type="button"
-            class="flex items-center gap-2.5 w-full px-3.5 py-2.5 text-[13px] text-gray-700 hover:bg-gray-50 transition-colors"
+            class="flex items-center gap-2.5 w-full h-9 px-2.5 rounded-md text-[13px] text-gray-700 whitespace-nowrap hover:bg-gray-50 transition-colors"
             @click="showMenu = false; emit('about')"
           >
-            <svg class="w-4 h-4 text-gray-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg class="w-4 h-4 text-gray-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <circle cx="12" cy="12" r="10" />
               <line x1="12" y1="16" x2="12" y2="12" />
               <line x1="12" y1="8" x2="12.01" y2="8" />
@@ -100,19 +103,17 @@ onUnmounted(() => document.removeEventListener('click', handleGlobalClick));
             <span>关于</span>
           </button>
 
-          <div class="h-px bg-gray-100 my-1.5" />
-
           <button
             type="button"
-            class="flex items-center gap-2.5 w-full px-3.5 py-2.5 text-[13px] text-gray-700 hover:bg-gray-50 transition-colors"
+            class="flex items-center gap-2.5 w-full h-9 px-2.5 rounded-md text-[13px] text-gray-700 whitespace-nowrap hover:bg-gray-50 transition-colors"
             aria-label="打开管理页面"
             @click="showMenu = false; emit('manage')"
           >
-            <svg class="w-4 h-4 text-gray-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg class="w-4 h-4 text-gray-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
               <line x1="9" y1="3" x2="9" y2="21" />
             </svg>
-            <span class="text-left">打开管理页面<small class="block text-[11px] text-gray-400 mt-0.5">账户管理、备份与配置</small></span>
+            <span>打开管理页面</span>
           </button>
         </div>
       </div>
