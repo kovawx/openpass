@@ -216,13 +216,17 @@ try {
   console.log('TOOLBAR_TIMING', JSON.stringify({ shellMs: scanTiming.toolbarShellMs, matchedCodeMs: scanTiming.toolbarMatchedCodeMs }));
   await popup.close(); await github.type('#otp', code); await github.click('#verify');
   assert.equal(await github.$eval('body', el => el.dataset.confirmed), code);
-  await github.$eval('#otp', input => {
+  const scansBeforeMovingField = await github.$eval('#otp', input => {
+    const scans = Number(document.documentElement.dataset.openpassTestScans ?? 0);
     const panel = document.createElement('section');
     input.before(panel);
     panel.append(input);
     input.autocomplete = 'one-time-code';
+    return scans;
   });
   const fillButton = '.openpass-float-btn';
+  await github.waitForFunction(before => Number(document.documentElement.dataset.openpassTestScans) > before,
+    {}, scansBeforeMovingField);
   await github.waitForSelector(fillButton);
   const countLayoutScans = await github.evaluate(async () => {
     const count = () => Number(document.documentElement.dataset.openpassTestScans);
