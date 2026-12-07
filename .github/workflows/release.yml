@@ -19,21 +19,24 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
       - name: Determine tag
         id: tag
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${GITHUB_REF#refs/tags/}"
+          TAG="${REQUESTED_TAG:-${GITHUB_REF#refs/tags/}}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
           fi
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Release tag: $TAG"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -53,7 +56,7 @@ jobs:
           VERSION="${TAG#v}"
           VERSION="${VERSION%%-*}"
           BUILD_TIME=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
-          COMMIT_HASH="${{ github.sha }}"
+          COMMIT_HASH=$(git rev-parse HEAD)
 
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "tag=$TAG" >> $GITHUB_OUTPUT
@@ -96,38 +99,26 @@ jobs:
       - name: Lint
         run: pnpm lint:check
 
-      - name: Build extension
-        run: pnpm build
-
-      - name: Package extension
+      - name: Package Chromium and Firefox extensions
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          npx wxt zip
-          # WXT 输出到 .output/chrome-mv3.zip 或类似路径
-          OUTPUT_ZIP=$(find .output -name '*.zip' -type f | head -1)
-          echo "Found output zip: $OUTPUT_ZIP"
-          if [ -n "$OUTPUT_ZIP" ]; then
-            cp "$OUTPUT_ZIP" "${TAG}.zip"
-            echo "Package created: ${TAG}.zip"
-          else
-            # Fallback: manually zip .output/chrome-mv3
-            if [ -d ".output/chrome-mv3" ]; then
-              cd .output/chrome-mv3
-              zip -r "../../${TAG}.zip" .
-              cd ../..
-            fi
-            echo "Package created (fallback): ${TAG}.zip"
-          fi
-          echo "=== Package verification ==="
-          ls -la *.zip 2>/dev/null || echo "No zip file found in workspace!"
-          file "${TAG}.zip" 2>/dev/null || echo "Zip file not found: ${TAG}.zip"
-          echo "==========================="
+          pnpm zip
+          pnpm zip:firefox
+          cp ".output/openpass-${VERSION}-chrome.zip" "${TAG}.zip"
+          cp ".output/openpass-${VERSION}-firefox.zip" "${TAG}-firefox.zip"
+          unzip -p "${TAG}.zip" manifest.json | node -e 'const m = JSON.parse(require("fs").readFileSync(0, "utf8")); require("assert/strict").equal(m.version, process.env.VERSION); require("assert/strict").ok(m.background.service_worker)'
+          unzip -p "${TAG}-firefox.zip" manifest.json | node -e 'const m = JSON.parse(require("fs").readFileSync(0, "utf8")); require("assert/strict").equal(m.version, process.env.VERSION); require("assert/strict").ok(m.background.scripts?.length)'
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.tag.outputs.tag }}-zip
-          path: ${{ steps.tag.outputs.tag }}.zip
+          path: |
+            ${{ steps.tag.outputs.tag }}.zip
+            ${{ steps.tag.outputs.tag }}-firefox.zip
+          if-no-files-found: error
           retention-days: 1
 
       - name: Find previous tag
@@ -246,19 +237,6 @@ jobs:
             echo "CHANGELOG_EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify release file
-        run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          echo "Checking for: ${TAG}.zip"
-          if [ -f "${TAG}.zip" ]; then
-            echo "✅ Release file exists: $(ls -lh ${TAG}.zip)"
-          else
-            echo "❌ Release file NOT found!"
-            # Try to find it
-            find . -name "*.zip" -type f 2>/dev/null
-            exit 1
-          fi
-
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
@@ -267,16 +245,17 @@ jobs:
           body_path: ${{ runner.temp }}/CHANGELOG.md
           files: |
             ${{ steps.tag.outputs.tag }}.zip
+            ${{ steps.tag.outputs.tag }}-firefox.zip
           prerelease: ${{ contains(steps.tag.outputs.tag, '-rc') || contains(steps.tag.outputs.tag, '-alpha') || contains(steps.tag.outputs.tag, '-beta') || contains(steps.tag.outputs.tag, '-dev') }}
           draft: false
-          allowUpdates: true
-          updateOnlyUnreleased: true
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Summary
         run: |
           echo "✅ Release ${{ steps.tag.outputs.tag }} built and uploaded successfully!"
-          echo "📦 Package: ${{ steps.tag.outputs.tag }}.zip"
+          echo "📦 Chromium: ${{ steps.tag.outputs.tag }}.zip"
+          echo "📦 Firefox: ${{ steps.tag.outputs.tag }}-firefox.zip"
           echo "🕐 Build time: ${{ steps.version.outputs.build_time }}"
           echo "🔗 Commit: ${{ steps.version.outputs.commit_hash }}"

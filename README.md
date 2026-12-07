@@ -27,13 +27,15 @@ OpenPass 是一款 Chrome 浏览器扩展，支持 TOTP/HOTP 验证码管理。�
 ### 安装
 
 1. 前往 [Chrome 网上应用店](https://chromewebstore.google.com)搜索 ["OpenPass"](https://chromewebstore.google.com/search/OpenPass) 安装
-2. 或前往 [Releases](https://github.com/kovawx/openpass/releases) 下载最新版本手动安装
+2. 或前往 [Releases](https://github.com/kovawx/openpass/releases) 下载手动安装包。Chrome 等 Chromium 浏览器使用 `vX.Y.Z.zip`，Firefox 使用 `vX.Y.Z-firefox.zip`。
 
-**手动安装步骤：**
+**Chrome 手动安装步骤：**
 1. 下载 zip 包并解压到本地目录
 2. 打开 Chrome，访问 `chrome://extensions/`
 3. 开启右上角 **开发者模式**
 4. 点击 **加载已解压的扩展程序**，选择解压目录
+
+**Firefox 临时安装：** 访问 `about:debugging#/runtime/this-firefox`，点击「临时载入附加组件」并选择 Firefox ZIP。临时扩展在重启 Firefox 后会移除。[Mozilla 安装说明](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/)
 
 ### 基本使用
 
