@@ -156,10 +156,12 @@ export default defineBackground(() => {
   let cloudPullInFlight: Promise<unknown> | null = null;
   let backupScheduleUpdate: Promise<void> = Promise.resolve();
 
-  void Promise.all([
-    chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }),
-    chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
-  ]).catch((error) => console.error('OpenPass: 限制存储访问失败', error));
+  if (!import.meta.env.FIREFOX) {
+    void Promise.all([
+      chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }),
+      chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
+    ]).catch((error) => console.error('OpenPass: 限制存储访问失败', error));
+  }
 
   // 升级时已有管理会话可直接初始化免密副本，不要求用户再输一次密码。
   void withVaultLock(async () => {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { cloudBackupPermissions } from '@/utils/cloudPermissions';
 import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue';
 import { useSecretStore, type Secret } from '@/stores/secrets';
 import { useAuthStore } from '@/stores/auth';
@@ -489,6 +490,10 @@ async function refreshCloudStatus() {
   cloudStatus.value = await loadCloudBackupStatus();
 }
 
+function requestCloudBackupPermissions() {
+  return chrome.permissions.request(cloudBackupPermissions(getCloudEndpointOriginPatterns(cloudSettings.value)));
+}
+
 async function saveCloudSettings() {
   if (!authStore.sessionKey) {
     showToast('请先解锁 OpenPass', 'error');
@@ -504,10 +509,8 @@ async function saveCloudSettings() {
   cloudActionError.value = '';
   let configurationSaved = false;
   try {
-    const granted = await chrome.permissions.request({
-      origins: getCloudEndpointOriginPatterns(cloudSettings.value)
-    });
-    if (!granted) throw new Error('未获得 S3 Endpoint 访问权限');
+    const granted = await requestCloudBackupPermissions();
+    if (!granted) throw new Error('未获得云端同步授权');
 
     const storedSecrets = hasStoredCloudCredentials.value
       ? await loadCloudBackupSecrets(authStore.sessionKey)
@@ -576,10 +579,8 @@ async function handleCloudSyncToggle() {
 
   togglingCloud.value = true;
   try {
-    const granted = await chrome.permissions.request({
-      origins: getCloudEndpointOriginPatterns(cloudSettings.value)
-    });
-    if (!granted) throw new Error('未获得 S3 Endpoint 访问权限');
+    const granted = await requestCloudBackupPermissions();
+    if (!granted) throw new Error('未获得云端同步授权');
     await chrome.storage.local.set({
       cloudBackupSettings: cloudSettings.value,
       cloudBackupStatus: { ...cloudStatus.value, state: 'idle', message: null }
@@ -598,8 +599,8 @@ async function testCloudConnection() {
   testingCloud.value = true;
   cloudActionError.value = '';
   try {
-    const granted = await chrome.permissions.request({ origins: getCloudEndpointOriginPatterns(cloudSettings.value) });
-    if (!granted) throw new Error('未获得云端地址访问权限');
+    const granted = await requestCloudBackupPermissions();
+    if (!granted) throw new Error('未获得云端同步授权');
     const result = await chrome.runtime.sendMessage({ action: 'testCloudBackupConnection' });
     if (result?.error) throw new Error(result.error);
     showToast(result?.exists ? '连接成功，已找到云端备份' : '连接成功，尚无云端备份', 'success');
@@ -627,8 +628,8 @@ async function synchronizeCloud() {
 async function syncCloudNow() {
   cloudActionError.value = '';
   try {
-    const granted = await chrome.permissions.request({ origins: getCloudEndpointOriginPatterns(cloudSettings.value) });
-    if (!granted) throw new Error('未获得云端地址访问权限');
+    const granted = await requestCloudBackupPermissions();
+    if (!granted) throw new Error('未获得云端同步授权');
     await synchronizeCloud(); showToast('多设备双向同步完成', 'success');
   }
   catch (error) {

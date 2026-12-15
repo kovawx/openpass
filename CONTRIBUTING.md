@@ -113,6 +113,10 @@ feature/fix 分支  →  PR 到 develop  →  测试  →  PR 到 main  →  发
    - 开发模式选择项目下的 `.output/chrome-mv3-dev` 目录
    - 使用 `pnpm build` 构建的生产版本时，选择 `.output/chrome-mv3` 目录
 
+### 构建 Firefox 审核包
+
+使用 Node.js 22 和 `package.json` 中固定的 pnpm 版本。在源码根目录运行 `pnpm install --frozen-lockfile`，然后运行 `pnpm zip:firefox`。构建无需 API 密钥或额外环境变量。`.output/` 中的 `openpass-<版本>-firefox.zip` 是安装包，`openpass-<版本>-sources.zip` 是供 Mozilla 审核的可读源码包。
+
 ### 项目结构
 
 ```

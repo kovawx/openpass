@@ -15,6 +15,7 @@ import {
   type BackupSecretLike
 } from './backup';
 import { unwrapCloudBackup, wrapBackupForCloud } from './cloudBackup';
+import { cloudBackupPermissions } from './cloudPermissions';
 import {
   loadCloudBackupSecrets,
   loadCloudBackupSettings,
@@ -120,10 +121,14 @@ async function resolveRuntime(masterPassword: string, allowDisabled = false) {
   ]);
   if (!settings.enabled && !allowDisabled) throw new Error('云端备份未启用');
   const normalized = validateCloudBackupInput(settings);
-  if (chrome.permissions?.contains && !await chrome.permissions.contains({
-    origins: getCloudEndpointOriginPatterns(normalized)
-  })) {
-    throw new Error('云端地址尚未获得访问权限，请在设置页保存配置或重新测试连接以授权');
+  if (import.meta.env.FIREFOX) {
+    const granted = await chrome.permissions.getAll() as chrome.permissions.Permissions & { data_collection?: string[] };
+    if (!Array.isArray(granted.data_collection)) throw new Error('Firefox 数据授权功能未启用，无法进行云端同步');
+  }
+  if (chrome.permissions?.contains && !await chrome.permissions.contains(
+    cloudBackupPermissions(getCloudEndpointOriginPatterns(normalized))
+  )) {
+    throw new Error('尚未获得云端同步授权，请在设置页保存配置或重新测试连接');
   }
   return { settings: normalized, secrets, client: createClient(normalized, secrets) };
 }

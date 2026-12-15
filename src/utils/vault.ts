@@ -1,6 +1,6 @@
 import CryptoUtils, { type VaultKey } from './crypto';
 import { assertSessionKey, decryptSessionData, getSessionVaultKey, getValidSession, getValidSessionKey } from './session';
-import { encryptDailyVault, hasDailyWriteKey, prepareDailyWriteKeys, retainDailyWriteKeys } from './deviceVaultWrite';
+import { encryptDailyVault, getPrivateDeviceOtpKey, hasDailyWriteKey, prepareDailyWriteKeys, retainDailyWriteKeys, savePrivateDeviceOtpKey } from './deviceVaultWrite';
 import { encryptedBackupFields, getBackupEncryptionSettings } from './backup';
 import { normalizeOtpSettings, type OtpSettings } from './otp';
 import { normalizeAccountOrganization, type AccountOrganization } from './accountOrganization';
@@ -37,22 +37,30 @@ interface DeviceOtpState {
   deviceOtpRevision: string | null;
 }
 
+function getDeviceOtpKey(localKey: unknown) {
+  // Firefox content scripts can access storage.local, but not extension-origin IndexedDB.
+  if (import.meta.env.FIREFOX) return getPrivateDeviceOtpKey();
+  return typeof localKey === 'string' ? localKey : undefined;
+}
+
 /** 设备能力与主密码独立；主密码仍保护管理会话和可移植备份。 */
 export async function prepareDeviceOtpState(secrets: VaultSecret[], revision: string, enabled?: boolean): Promise<DeviceOtpState> {
   const state = await chrome.storage.local.get<{ deviceOtpEnabled?: boolean; deviceOtpKey?: string }>(['deviceOtpEnabled', 'deviceOtpKey']);
   const deviceOtpEnabled = enabled ?? state.deviceOtpEnabled !== false;
   if (!deviceOtpEnabled) return { deviceOtpEnabled, deviceOtpKey: null, encryptedDeviceOtpSecrets: null, deviceOtpRevision: null };
-  const deviceOtpKey = state.deviceOtpKey || CryptoUtils.arrayBufferToBase64(globalThis.crypto.getRandomValues(new Uint8Array(32)).buffer);
+  const storedKey = await getDeviceOtpKey(state.deviceOtpKey);
+  const deviceOtpKey = storedKey || CryptoUtils.arrayBufferToBase64(globalThis.crypto.getRandomValues(new Uint8Array(32)).buffer);
+  if (import.meta.env.FIREFOX && !storedKey) await savePrivateDeviceOtpKey(deviceOtpKey);
   // Daily append must preserve the complete existing records, including sync
   // timestamps. Only the background reads this copy; UI replies stay redacted.
   const records = secrets.map((entry) => ({ ...entry }));
-  return { deviceOtpEnabled, deviceOtpKey, deviceOtpRevision: revision,
+  return { deviceOtpEnabled, deviceOtpKey: import.meta.env.FIREFOX ? null : deviceOtpKey, deviceOtpRevision: revision,
     encryptedDeviceOtpSecrets: await CryptoUtils.encrypt(JSON.stringify(records), deviceOtpKey) };
 }
 
 export async function assertDeviceOtpAccess(context: DeviceOtpContext) {
   const state = await chrome.storage.local.get(['deviceOtpEnabled', 'deviceOtpKey', 'deviceOtpRevision', 'encryptedDeviceOtpSecrets', 'encryptedSecrets']);
-  if (state.deviceOtpEnabled === false || state.deviceOtpKey !== context.key || state.deviceOtpRevision !== context.revision ||
+  if (state.deviceOtpEnabled === false || await getDeviceOtpKey(state.deviceOtpKey) !== context.key || state.deviceOtpRevision !== context.revision ||
       state.encryptedSecrets !== context.revision || state.encryptedDeviceOtpSecrets !== context.ciphertext) {
     throw new Error('验证码数据已变更，请重新操作');
   }
@@ -61,11 +69,12 @@ export async function assertDeviceOtpAccess(context: DeviceOtpContext) {
 export async function readDeviceOtpVault() {
   const state = await chrome.storage.local.get(['deviceOtpEnabled', 'deviceOtpKey', 'deviceOtpRevision', 'encryptedDeviceOtpSecrets', 'encryptedSecrets', 'hotpCounters']);
   if (state.deviceOtpEnabled === false) throw new Error('验证码免密已关闭，请先解锁 OpenPass');
-  if (typeof state.deviceOtpKey !== 'string' || typeof state.encryptedDeviceOtpSecrets !== 'string' ||
+  const key = await getDeviceOtpKey(state.deviceOtpKey);
+  if (typeof key !== 'string' || typeof state.encryptedDeviceOtpSecrets !== 'string' ||
       typeof state.deviceOtpRevision !== 'string' || state.deviceOtpRevision !== state.encryptedSecrets) {
     throw new Error('请先用主密码解锁一次，完成验证码免密初始化');
   }
-  const context = { key: state.deviceOtpKey, revision: state.deviceOtpRevision, ciphertext: state.encryptedDeviceOtpSecrets };
+  const context = { key, revision: state.deviceOtpRevision, ciphertext: state.encryptedDeviceOtpSecrets };
   const secrets = normalizeVaultSecrets(JSON.parse(await CryptoUtils.decrypt(context.ciphertext, context.key)));
   const adjusted = await applyHotpCounters(secrets, state.hotpCounters as Record<string, number> | undefined);
   await assertDeviceOtpAccess(context);
@@ -308,7 +317,7 @@ export async function migrateLegacyVault(password: string, initialize = false) {
   const independentBackup = settings.enableBackupEncryption && !settings.useMasterPasswordForBackup && settings.encryptedBackupPassword;
   const enabled = data.deviceOtpEnabled !== false;
   const [deviceReady, backupReady] = await Promise.all([
-    !enabled || (!migrating && data.deviceOtpRevision === ciphertext && typeof data.deviceOtpKey === 'string' &&
+    !enabled || (!migrating && data.deviceOtpRevision === ciphertext && typeof await getDeviceOtpKey(data.deviceOtpKey) === 'string' &&
       typeof data.encryptedDeviceOtpSecrets === 'string' && hasDailyWriteKey(ciphertext as string)),
     !independentBackup || (typeof data.encryptedSecretsForBackup === 'string' &&
       (!enabled || hasDailyWriteKey(data.encryptedSecretsForBackup).catch(() => false)))

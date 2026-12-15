@@ -2,6 +2,7 @@ import CryptoUtils, { type VaultKey } from './crypto';
 
 const DATABASE = 'OpenPassDailyWriteDB';
 const STORE = 'keys';
+const DEVICE_OTP_KEY = 'device-otp';
 export const DAILY_WRITE_SETUP_MESSAGE = '请先解锁一次以初始化免密添加，之后新增账户无需重复验证';
 
 function keyId(ciphertext: string) {
@@ -44,13 +45,33 @@ async function prepareKey({ ciphertext, password, vaultKey }: { ciphertext: stri
   return CryptoUtils.importVaultKey(derived, ['encrypt']);
 }
 
-async function getDailyWriteKey(ciphertext: string): Promise<CryptoKey | undefined> {
+async function getStoredKey<T>(id: string): Promise<T | undefined> {
   const db = await openDatabase();
   try {
-    return await new Promise<CryptoKey | undefined>((resolve, reject) => {
+    return await new Promise<T | undefined>((resolve, reject) => {
       const transaction = db.transaction(STORE);
-      const request = transaction.objectStore(STORE).get(keyId(ciphertext));
+      const request = transaction.objectStore(STORE).get(id);
       transaction.oncomplete = () => resolve(request.result);
+      transaction.onabort = () => reject(transaction.error);
+    });
+  } finally { db.close(); }
+}
+
+function getDailyWriteKey(ciphertext: string) {
+  return getStoredKey<CryptoKey>(keyId(ciphertext));
+}
+
+export function getPrivateDeviceOtpKey() {
+  return getStoredKey<string>(DEVICE_OTP_KEY);
+}
+
+export async function savePrivateDeviceOtpKey(key: string) {
+  const db = await openDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(STORE, 'readwrite');
+      transaction.objectStore(STORE).put(key, DEVICE_OTP_KEY);
+      transaction.oncomplete = () => resolve();
       transaction.onabort = () => reject(transaction.error);
     });
   } finally { db.close(); }
@@ -71,6 +92,7 @@ export async function encryptDailyVault(plaintext: string, currentCiphertext: st
 // Run after the atomic vault commit, so failed commits retain their old keys.
 export async function retainDailyWriteKeys(ciphertexts: string[]) {
   const keep = new Set(ciphertexts.map(keyId));
+  if (ciphertexts.length && import.meta.env.FIREFOX) keep.add(DEVICE_OTP_KEY);
   const db = await openDatabase();
   try {
     await new Promise<void>((resolve, reject) => {
