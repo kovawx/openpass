@@ -1,5 +1,11 @@
 import { installGlobalRuntimeErrorListeners } from '@/utils/runtimeErrors';
-import { detectOtpInputGroups, MFA_METHOD_SELECTOR } from '@/utils/otpInputDom';
+import {
+  detectOtpInputGroups,
+  discoverOtpCandidates,
+  measureOtpGroup,
+  MFA_METHOD_SELECTOR,
+  type DetectedOtpGroup as OtpGroup
+} from '@/utils/otpInputDom';
 import { readQrElementSource, readQrImageSource, readPageQrSources } from '@/utils/qrImage';
 import { withQrTimeout, type NormalizedPoint } from '@/utils/qrScan';
 
@@ -11,15 +17,6 @@ interface ContentSecret {
   site: string;
   name?: string;
   digits?: number;
-}
-
-/** 一个 OTP 组：单输入（整码）或多输入（逐位） */
-interface OtpGroup {
-  /** DOM 顺序的输入框；单输入组只有 1 个 */
-  inputs: HTMLInputElement[];
-  /** 组的第一个输入框，作为按钮的唯一 key */
-  anchor: HTMLInputElement;
-  isMulti: boolean;
 }
 
 interface GroupButtonEntry {
@@ -339,10 +336,28 @@ export default defineContentScript({
     }
 
     function positionGroupButton(group: OtpGroup, button: HTMLDivElement, rect: DOMRect) {
-      const top = `${rect.top + rect.height / 2}px`;
-      const left = group.isMulti
-        ? `${Math.max(4, rect.left - 32)}px`
-        : `${Math.max(4, rect.right - 30)}px`;
+      let compact = false;
+      let x = Math.max(4, rect.right - 30);
+      let y = rect.top + rect.height / 2;
+      if (group.isMulti) {
+        const size = 28;
+        const gap = 6;
+        const maxLeft = document.documentElement.clientWidth - size - 4;
+        if (rect.left >= size + gap + 4) x = rect.left - size - gap;
+        else if (rect.right + gap <= maxLeft) x = rect.right + gap;
+        else {
+          // 两侧都放不下时移到整组上方或下方，避免挤进第一格。
+          compact = true;
+          const smallSize = 22;
+          x = Math.max(4, Math.min(rect.right - smallSize, maxLeft + size - smallSize));
+          y = rect.top >= smallSize + gap + 4
+            ? rect.top - gap - smallSize / 2
+            : rect.bottom + gap + smallSize / 2;
+        }
+      }
+      button.classList.toggle('openpass-compact', compact);
+      const top = `${y}px`;
+      const left = `${x}px`;
       if (button.style.top !== top) button.style.top = top;
       if (button.style.left !== left) button.style.left = left;
     }
@@ -378,9 +393,12 @@ export default defineContentScript({
       button.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
-        const [liveGroup] = detectOtpInputGroups(group.inputs.filter(isVisibleInput));
-        if (liveGroup?.anchor === group.anchor) void fillCode(liveGroup.inputs, button);
-        else scheduleDetection();
+        const current = groupButtons.get(group.anchor)?.group;
+        if (!current) return;
+        const [liveGroup] = detectOtpInputGroups(current.inputs.filter(isVisibleInput));
+        if (liveGroup?.anchor === current.anchor && liveGroup.isMulti === current.isMulti) {
+          void fillCode(liveGroup.inputs, button);
+        } else scheduleDetection();
       });
 
       document.body.appendChild(button);
@@ -397,7 +415,7 @@ export default defineContentScript({
     }
 
     function discoverInputGroups() {
-      detectedGroups = detectOtpInputGroups(
+      detectedGroups = discoverOtpCandidates(
         Array.from(document.querySelectorAll<HTMLInputElement>('input')).filter(isEditableInput)
       );
       layoutObserver?.disconnect();
@@ -422,16 +440,17 @@ export default defineContentScript({
       if (!document.body) return;
       // Read geometry before inserting or moving any button.
       const visibleGroups = detectedGroups.filter(group => group.inputs.every(isVisibleInput))
-        .map(group => ({ group, rect: group.anchor.getBoundingClientRect() }));
+        .map(group => ({ group, rect: measureOtpGroup(group) }));
       const liveAnchors = new Set<HTMLInputElement>();
 
       for (const { group, rect } of visibleGroups) {
+        if (!rect) continue;
         liveAnchors.add(group.anchor);
         const existing = groupButtons.get(group.anchor);
         if (existing?.button.isConnected) {
           // DOM 可能增删了分位输入框，同步最新列表
-          existing.group.inputs = group.inputs;
-          existing.group.isMulti = group.isMulti;
+          existing.group = group;
+          existing.button.classList.toggle('openpass-group', group.isMulti);
           const title = describeGroup(group);
           if (existing.button.title !== title) existing.button.title = title;
           positionGroupButton(existing.group, existing.button, rect);
@@ -654,7 +673,7 @@ export default defineContentScript({
 
       const rect = button.getBoundingClientRect();
       selector.style.top = `${rect.bottom + 8}px`;
-      selector.style.right = `${window.innerWidth - rect.right}px`;
+      selector.style.left = `${Math.max(4, Math.min(rect.right - 280, window.innerWidth - 284))}px`;
       document.body.appendChild(selector);
 
       startCountdown(selector, matches);
@@ -853,6 +872,7 @@ const CONTENT_STYLES = String.raw`
   transition: background 0.2s, opacity 0.2s, transform 0.15s;
   z-index: 2147483646;
 }
+.openpass-float-btn.openpass-compact { width: 22px; height: 22px; border-radius: 6px; }
 .openpass-float-btn:hover { background: #4338ca; opacity: 1; transform: translateY(-50%) scale(1.08); }
 .openpass-float-btn:active { transform: translateY(-50%) scale(0.95); }
 .openpass-float-btn svg { width: 16px; height: 16px; pointer-events: none; }
@@ -860,7 +880,8 @@ const CONTENT_STYLES = String.raw`
 /* 密钥选择弹层 */
 .openpass-selector {
   position: fixed;
-  width: 280px;
+  box-sizing: border-box;
+  width: min(280px, calc(100vw - 8px));
   max-height: 320px;
   overflow-y: auto;
   background: #fff;

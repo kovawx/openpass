@@ -258,30 +258,25 @@ function isShortInput(signals: OtpInputSignals): boolean {
   return (signals.maxLength || 0) >= 1 && (signals.maxLength || 0) <= SPLIT_MAX_LENGTH;
 }
 
-/** 短框只用于收集分组；最终识别必须通过相同的来源分类。 */
-export function isPotentialSplitOtpInput(signals: OtpInputSignals): boolean {
-  return (
-    INPUT_TYPES.includes(signals.type.toLowerCase()) &&
-    isShortInput(signals) &&
-    ['code', 'unknown'].includes(classifyOtpInput(signals).role)
-  );
-}
+/** 允许整码粘贴时，紧凑布局还必须有 OTP 语义，不能只凭一排数字框判断。 */
+export function isOtpSplitGroup(inputs: OtpInputSignals[], inferFromLayout = false): boolean {
+  if (!TARGET_LENGTHS.includes(inputs.length)) return false;
+  if (!inputs.every(input => INPUT_TYPES.includes(input.type.toLowerCase()))) return false;
+  if (inferFromLayout ? inputs.some(input => input.hasAdjacentImage) : !inputs.every(isShortInput))
+    return false;
 
-export function isOtpSplitGroup(inputs: OtpInputSignals[]): boolean {
-  if (!TARGET_LENGTHS.includes(inputs.length) || !inputs.every(isPotentialSplitOtpInput))
-    return false;
   const classifications = inputs.map(classifyOtpInput);
-  if (!classifications.every((item) => ['authenticator', 'unknown'].includes(item.source)))
-    return false;
-  // 完整分组加 OTP/代码语义或数字输入约束形成兼容证据，数量本身仍不足。
-  return (
-    classifications.some(
-      (item) =>
-        item.source === 'authenticator' ||
-        item.hints.standardOtp ||
-        item.hints.otpIntent ||
-        item.hints.contextCode ||
-        (item.role === 'code' && item.hints.codeStep)
-    ) || classifications.every((item) => item.hints.codeConstraint)
+  if (!classifications.every(item =>
+    ['code', 'unknown'].includes(item.role) && ['authenticator', 'unknown'].includes(item.source)
+  )) return false;
+
+  return classifications.some(item =>
+    item.source === 'authenticator' ||
+    item.hints.standardOtp ||
+    item.hints.otpIntent ||
+    item.hints.contextCode ||
+    (item.role === 'code' && item.hints.codeStep)
+  ) || classifications.every(item =>
+    item.hints.codeConstraint && (!inferFromLayout || item.role === 'code')
   );
 }

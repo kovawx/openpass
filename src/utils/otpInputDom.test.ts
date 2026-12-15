@@ -275,3 +275,62 @@ describe('实际 DOM 的分位组', () => {
     expect(detectOtpInputGroups(inputs.slice(0, 5))).toEqual([]);
   });
 });
+
+describe('允许整码粘贴的分位组', () => {
+  function row(attributes: string, length = 6, help = '', media = '') {
+    const inputs = page(`<form><div><p>${help}</p><div>
+      ${`<span><input ${attributes}></span>`.repeat(length)}
+      </div>${media}</div><button>验证</button></form>`);
+    inputs.forEach((input, index) => {
+      input.getBoundingClientRect = () => new DOMRect(50 * index, 100, 44, 44);
+    });
+    return inputs;
+  }
+
+  it.each([6, 8])('%i 格都使用 one-time-code 和整码长度时只生成一个组', length => {
+    const inputs = row(`autocomplete="one-time-code" maxlength="${length}"`, length);
+    const groups = detectOtpInputGroups(inputs);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].isMulti).toBe(true);
+    expect(groups[0].inputs).toEqual(inputs);
+  });
+
+  it('可从共享的验证器说明识别未声明 maxlength 的数字格', () => {
+    const inputs = row('inputmode="numeric"', 6, '请输入身份验证应用生成的六位数验证码。');
+    expect(detectOtpInputGroups(inputs).map(group => group.inputs)).toEqual([inputs]);
+  });
+
+  it('首格允许整码粘贴、其余限一位时仍按顺序分组', () => {
+    const inputs = row('maxlength="1"');
+    inputs[0].autocomplete = 'one-time-code';
+    inputs[0].maxLength = 6;
+    expect(detectOtpInputGroups(inputs).map(group => group.inputs)).toEqual([inputs]);
+  });
+
+  it('宽框各自保留独立的整码填充入口', () => {
+    const inputs = row('autocomplete="one-time-code"');
+    inputs.forEach((input, i) => {
+      input.getBoundingClientRect = () => new DOMRect(0, i * 60, 180, 44);
+    });
+    expect(detectOtpInputGroups(inputs).map(group => group.inputs)).toEqual(inputs.map(input => [input]));
+  });
+
+  it('不将缺位、跨行或混入其他用途的窄框当作可填充的验证码', () => {
+    const inputs = row('autocomplete="one-time-code"');
+    expect(detectOtpInputGroups(inputs.slice(0, 5))).toEqual([]);
+    inputs[3].autocomplete = 'current-password';
+    expect(detectOtpInputGroups(inputs)).toEqual([]);
+    inputs[3].autocomplete = 'one-time-code';
+    inputs[3].getBoundingClientRect = () => new DOMRect(150, 160, 44, 44);
+    expect(detectOtpInputGroups(inputs)).toEqual([]);
+    expect(detectOtpInputGroups(row('autocomplete="one-time-code"', 5))).toEqual([]);
+  });
+
+  it('普通数字、短信、邮件、图片验证码不因紧凑布局而合并或逐格显示按钮', () => {
+    expect(detectOtpInputGroups(row('inputmode="numeric"'))).toEqual([]);
+    for (const help of ['短信验证码', '邮箱验证码', '图片验证码']) {
+      expect(detectOtpInputGroups(row('autocomplete="one-time-code"', 6, help))).toEqual([]);
+    }
+    expect(detectOtpInputGroups(row('autocomplete="one-time-code"', 6, '', '<canvas></canvas>'))).toEqual([]);
+  });
+});

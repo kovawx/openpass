@@ -244,6 +244,41 @@ try {
   await github.waitForSelector(fillButton);
   await github.$eval(fillButton, button => button.click());
   await github.waitForFunction(() => /^\d{6}$/.test(document.querySelector('#otp').value));
+  // Some sites allow pasting the full code in any digit cell.
+  await github.$eval('#otp', input => {
+    const form = document.createElement('form');
+    form.style.cssText = 'margin:80px auto;text-align:center';
+    form.innerHTML = '<p>请输入身份验证应用生成的六位数验证码。</p>' +
+      '<div style="display:flex;justify-content:center;gap:6px">' +
+      '<input style="box-sizing:border-box;width:44px;height:44px;text-align:center" inputmode="numeric" autocomplete="one-time-code" maxlength="6">'.repeat(6) +
+      '</div><button>验证</button>';
+    input.replaceWith(form);
+  });
+  await github.waitForSelector(fillButton);
+  const assertSplitButton = async () => {
+    const result = await github.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const buttons = document.querySelectorAll('.openpass-float-btn');
+      const rect = buttons[0]?.getBoundingClientRect();
+      const cells = [...document.querySelectorAll('form input')].map(input => input.getBoundingClientRect());
+      return {
+        count: buttons.length,
+        outside: !!rect && cells.every(cell => rect.right <= cell.left || rect.left >= cell.right ||
+          rect.bottom <= cell.top || rect.top >= cell.bottom),
+        onScreen: !!rect && rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight
+      };
+    });
+    assert.deepEqual(result, { count: 1, outside: true, onScreen: true });
+  };
+  await assertSplitButton();
+  const viewport = github.viewport();
+  await github.setViewport({ width: 320, height: 600 });
+  await assertSplitButton();
+  await github.click(fillButton);
+  await github.waitForFunction(() => [...document.querySelectorAll('form input')].every(input => /^\d$/.test(input.value)));
+  assert.ok(expectedFixtureCodes().includes(await github.$$eval('form input', cells => cells.map(cell => cell.value).join(''))));
+  await github.setViewport(viewport);
+  console.log('PASS: six paste-enabled OTP cells share one unobstructed button and receive one digit each.');
   await ensureNoNavigation(browser);
   const controller = await fixturePage(browser, origin);
   const protectedResult = await controller.evaluate(() => chrome.runtime.sendMessage({ action: 'setDeviceOtpEnabled', enabled: false }));

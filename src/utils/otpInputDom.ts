@@ -156,6 +156,7 @@ export interface DetectedOtpGroup {
   inputs: HTMLInputElement[];
   anchor: HTMLInputElement;
   isMulti: boolean;
+  requiresCompactRow?: boolean;
 }
 
 function splitGroup(input: HTMLInputElement, readInputs: ReadEditableInputs): HTMLInputElement[] | null {
@@ -163,8 +164,7 @@ function splitGroup(input: HTMLInputElement, readInputs: ReadEditableInputs): HT
   for (let depth = 0; container && depth < MAX_CONTEXT_DEPTH; depth += 1) {
     if (container.matches('body, html')) break;
     const inputs = readInputs(container);
-    if (inputs.length > 8 || inputs.some((item) => maxLength(item) < 1 || maxLength(item) > 2))
-      break;
+    if (inputs.length > 8) break;
     if ([6, 8].includes(inputs.length)) return inputs;
     container = container.parentElement;
   }
@@ -172,7 +172,7 @@ function splitGroup(input: HTMLInputElement, readInputs: ReadEditableInputs): HT
 }
 
 /** 先按实际字段容器收集分位框，再分类；不把筛选后碰巧相邻的框拼在一起。 */
-export function detectOtpInputGroups(inputs: HTMLInputElement[]): DetectedOtpGroup[] {
+export function discoverOtpCandidates(inputs: HTMLInputElement[]): DetectedOtpGroup[] {
   const inputsByContainer = new Map<Element, HTMLInputElement[]>();
   function readInputs(container: Element) {
     const cached = inputsByContainer.get(container);
@@ -183,23 +183,55 @@ export function detectOtpInputGroups(inputs: HTMLInputElement[]): DetectedOtpGro
   }
 
   const eligible = new Set(inputs);
-  const visited = new Set<HTMLInputElement>();
   const groups: DetectedOtpGroup[] = [];
   for (const input of inputs) {
-    if (visited.has(input)) continue;
-    if (maxLength(input) >= 1 && maxLength(input) <= 2) {
-      const members = splitGroup(input, readInputs);
-      if (
-        !members ||
-        !members.every((member) => eligible.has(member)) ||
-        !isOtpSplitGroup(members.map(member => collectOtpInputSignals(member, readInputs)))
-      )
-        continue;
-      members.forEach((member) => visited.add(member));
-      groups.push({ inputs: members, anchor: members[0], isMulti: true });
-    } else if (isOtpInput(collectOtpInputSignals(input, readInputs))) {
+    const members = splitGroup(input, readInputs);
+    const short = maxLength(input) >= 1 && maxLength(input) <= 2;
+    if (!short && isOtpInput(collectOtpInputSignals(input, readInputs))) {
       groups.push({ inputs: [input], anchor: input, isMulti: false });
+    }
+    if (!members || members[0] !== input || !members.every(member => eligible.has(member))) continue;
+
+    const requiresCompactRow = members.some(item => maxLength(item) < 1 || maxLength(item) > 2);
+    const signals = members.map(member => {
+      // 只在判断这组候选时共享字段说明，不能把其他输入框的文案带进来。
+      return collectOtpInputSignals(member, container => {
+        const fields = readInputs(container);
+        return fields.every(field => members.includes(field)) ? [member] : fields;
+      });
+    });
+    if (isOtpSplitGroup(signals, requiresCompactRow)) {
+      groups.push({ inputs: members, anchor: input, isMulti: true, requiresCompactRow });
     }
   }
   return groups;
+}
+
+// 只有足够显示整码和按钮的框才可单独填充。布局变化时只重新测量候选框。
+const MAX_CELL_WIDTH = 72;
+
+export function measureOtpGroup(group: DetectedOtpGroup): DOMRect | null {
+  const first = group.anchor.getBoundingClientRect();
+  if (!group.isMulti) return first.width > 0 && first.width <= MAX_CELL_WIDTH ? null : first;
+
+  const cells = group.inputs.map((input, index) => index ? input.getBoundingClientRect() : first);
+  if (group.requiresCompactRow) {
+    const center = first.top + first.height / 2;
+    if (cells.some(rect => rect.width <= 0 || rect.width > MAX_CELL_WIDTH ||
+      rect.top >= center || rect.bottom <= center)) return null;
+    const sorted = [...cells].sort((a, b) => a.left - b.left);
+    for (let i = 1; i < sorted.length; i++) {
+      const gap = sorted[i].left - sorted[i - 1].right;
+      if (gap < -1 || gap > 32) return null;
+    }
+  }
+  const left = Math.min(...cells.map(rect => rect.left));
+  const top = Math.min(...cells.map(rect => rect.top));
+  const right = Math.max(...cells.map(rect => rect.right));
+  const bottom = Math.max(...cells.map(rect => rect.bottom));
+  return new DOMRect(left, top, right - left, bottom - top);
+}
+
+export function detectOtpInputGroups(inputs: HTMLInputElement[]): DetectedOtpGroup[] {
+  return discoverOtpCandidates(inputs).filter(measureOtpGroup);
 }
